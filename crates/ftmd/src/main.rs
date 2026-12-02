@@ -2,6 +2,7 @@ mod frame;
 mod holder;
 mod hooks;
 mod procs;
+mod prs;
 mod state;
 mod trim;
 mod upgrade;
@@ -81,6 +82,7 @@ async fn daemon(inherited: Option<upgrade::Inherited>, origin: Option<upgrade::O
     }
     let loading = state.clone();
     tokio::task::spawn_blocking(move || state::load(&loading)).await??;
+    prs::start(&state);
     let mut upgrades = origin.map(|origin| upgrade::watch(state.clone(), origin));
     let mut terminate = signal(SignalKind::terminate())?;
     loop {

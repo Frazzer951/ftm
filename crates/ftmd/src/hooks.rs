@@ -54,6 +54,11 @@ pub fn settings(ftm: &Path) -> Value {
             .expect("array")
             .push(group);
     }
+    // Tracks the PRs an agent opens with `gh pr create`; `ftm hook post-bash` reads `[prs] enabled` when it runs.
+    hooks["PostToolUse"].as_array_mut().expect("array").push(json!({
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": format!("{ftm} hook post-bash >/dev/null 2>&1 || true"), "timeout": 5 }],
+    }));
     // `ftm hook session-start` reads `[tasks] enabled` when it runs, so the setting needs no ftmd restart.
     hooks.insert(
         "SessionStart".into(),
@@ -107,6 +112,11 @@ mod tests {
         );
         assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "AskUserQuestion");
         assert!(s["hooks"]["Stop"][0].get("matcher").is_none());
+        assert_eq!(s["hooks"]["PostToolUse"][1]["matcher"], "Bash");
+        assert_eq!(
+            s["hooks"]["PostToolUse"][1]["hooks"][0]["command"],
+            r"'/opt/it'\''s/ftm' hook post-bash >/dev/null 2>&1 || true"
+        );
     }
 
     #[test]
