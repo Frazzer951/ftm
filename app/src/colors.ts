@@ -70,7 +70,7 @@ export function pickerColor(color: string | null | undefined): string {
 }
 
 /// The app chrome's CSS variables for a theme: sidebar a little darker than the terminal, muted text blended from the
-/// foreground, accent from blue (palette 4), status dots from green/red/grey/blue, plus yellow for a finished turn not yet
+/// foreground, accent from blue (palette 4), status dots from green/red/grey/blue, success and merged (PRs) from green and magenta, plus yellow for a finished turn not yet
 /// looked at, each nudged until readable.
 export function chromeColors(bg: string, fg: string, p: string[]): { vars: Record<string, string>; dark: boolean } {
   const dark = luminance(bg) < 0.4;
@@ -90,6 +90,8 @@ export function chromeColors(bg: string, fg: string, p: string[]): { vars: Recor
     "--accent": accent,
     "--danger": readable(p[1], bg, fg),
     "--warning": readable(p[3], bg, fg),
+    "--success": readable(p[2], bg, fg),
+    "--merged": readable(p[5], bg, fg),
     "--status-starting": readable(p[4], sidebar, fg),
     "--status-working": readable(p[2], sidebar, fg),
     "--status-needs-input": readable(p[1], sidebar, fg),

@@ -70,6 +70,8 @@ test("status dots read against the sidebar even on a dim palette", () => {
     ["--status-unseen", 2.5],
     ["--status-idle", 2],
     ["--accent", 2],
+    ["--success", 2.5],
+    ["--merged", 2.5],
     ["--muted", 3],
   ] as const) {
     assert.ok(contrast(vars[name], vars["--sidebar"]) >= min, `${name} ${vars[name]} on ${vars["--sidebar"]}`);
