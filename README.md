@@ -168,6 +168,8 @@ FTM_WORKSPACE_ID=$LEADER ./target/debug/ftm spawn agent --path ../some-repo --wo
 WORKER=$(./target/debug/ftm spawn agent --name worker -- --model claude-sonnet-5-5 --permission-mode auto)  # args after -- go to claude
 ./target/debug/ftm move "$WORKER" --parent "$LEADER"   # or --top-level
 FTM_WORKSPACE_ID=$WORKER ./target/debug/ftm ask "Postgres or SQLite?" --option Postgres --option SQLite  # in the app's Tasks tab; the answer is typed into the worker
+FTM_WORKSPACE_ID=$WORKER ./target/debug/ftm pr track Frazzer951/ftm#1  # an agent's own `gh pr create` is tracked without this
+./target/debug/ftm pr ls       # checks, review, merged; the owner is told in its pane when it merges
 ./target/debug/ftm ls
 ./target/debug/ftm gc          # merged worktrees; --yes removes them and their branches
 ```
