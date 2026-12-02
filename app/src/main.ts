@@ -43,6 +43,7 @@ import { clampSidebarWidth, SIDEBAR_DEFAULT } from "./sidebar.ts";
 import { loadSounds, play, type SoundEntry, type SoundSettings } from "./sounds.ts";
 import "./style.css";
 import { Tabs } from "./tabs.ts";
+import { type Pr, PrAlerts, PrList } from "./prs.ts";
 import { type Task, TaskAlerts } from "./tasks.ts";
 import { checkStatus, compareVersions, type UpdateCheck, versionNotice } from "./version.ts";
 import { type Stat, Viewer } from "./viewer.ts";
@@ -86,7 +87,8 @@ type FtmEvent =
   | { event: "output"; pane: Id; data: string; reset: boolean }
   | { event: "update_blocked"; version: string | null; reason: string }
   | { event: "show"; workspace: Id; path: string }
-  | { event: "tasks"; tasks: Task[] };
+  | { event: "tasks"; tasks: Task[] }
+  | { event: "prs"; prs: Pr[] };
 
 interface PaneView {
   term: Terminal;
@@ -491,6 +493,8 @@ let workspaceSettings: WorkspaceSettings = { folder_color: "" };
 /// `[notifications] enabled` and `[tasks] enabled`; both on unless config.toml says otherwise.
 let notificationsEnabled = true;
 let tasksEnabled = true;
+/// `[prs] enabled`, which only config.toml sets; off hides the PRs tab and badges.
+let prsEnabled = true;
 
 const playSound = (name: string, volume = soundSettings.volume) => {
   play(name, volume).catch((err) => console.error(`playing ${name}`, err));
@@ -1199,6 +1203,7 @@ function buildSidebar() {
     ],
   ];
   inbox.render();
+  prList.render();
   $("sections").replaceChildren(
     ...sections
       .filter(([key, , rows]) => rows.length > 0 || key === "folders")
@@ -1283,6 +1288,15 @@ function workspaceRow(ws: Workspace, draggable: boolean): HTMLElement {
     tasks.title = `${asked} open task${asked === 1 ? "" : "s"} in the Tasks panel`;
     row.append(tasks);
   }
+  const prs = prsEnabled ? prList.openFor(ws.id) : { open: 0, attention: false };
+  if (prs.open > 0) {
+    const badge = document.createElement("span");
+    badge.className = "pr-badge";
+    badge.classList.toggle("urgent", prs.attention);
+    badge.textContent = `PR ${prs.open}`;
+    badge.title = `${prs.open} open PR${prs.open === 1 ? "" : "s"}${prs.attention ? ", some with failing checks or changes requested" : ""}`;
+    row.append(badge);
+  }
   if (viewer.unread(ws.id)) {
     const shown = document.createElement("span");
     shown.className = "artifact-badge";
@@ -1347,6 +1361,41 @@ const inbox = new Inbox<Workspace>(document.createElement("div"), {
   },
 });
 const taskAlerts = new TaskAlerts();
+
+const prList = new PrList<Workspace>(document.createElement("div"), {
+  workspaces: () => workspaces,
+  name: displayName,
+  color: (ws) => (ws.color ? workspaceColor(ws.color) : null),
+  dot: statusDot,
+  select: (id) => {
+    if (!workspaces.some((w) => w.id === id)) return;
+    viewer.showTasks(id, "prs");
+    selected = id;
+    render();
+  },
+  request,
+  openUrl: (url) => invoke("open_url", { url }).catch(console.error),
+  changed: () => {
+    viewer.tasksChanged();
+    renderSidebar();
+  },
+});
+const prAlerts = new PrAlerts();
+
+/// A merge gets a desktop notification; the owning agent hears of it in its pane from ftmd.
+async function onPrs(prs: Pr[]) {
+  prList.setPrs(prs);
+  const merged = prAlerts.update(prs);
+  if (!merged.length || !notificationsEnabled || !prsEnabled) return;
+  let granted = await isPermissionGranted();
+  if (!granted) granted = (await requestPermission()) === "granted";
+  if (!granted) return;
+  for (const p of merged) {
+    const ws = p.unclaimed ? undefined : workspaces.find((w) => w.id === p.workspace);
+    const who = ws ? displayName(ws) : p.owner_name;
+    sendNotification({ title: `PR merged: ${p.repo}#${p.number}`, body: `${p.title} (${who})` });
+  }
+}
 
 /// A new decision is announced like an agent needing input; a flag gets the notification without the sound.
 async function onTasks(tasks: Task[]) {
@@ -1690,6 +1739,11 @@ const viewer = new Viewer(
     el: inbox.root,
     counts: () => (tasksEnabled ? inbox.counts() : { open: 0, decisions: 0 }),
     enabled: () => tasksEnabled,
+  },
+  {
+    el: prList.root,
+    counts: () => (prsEnabled ? prList.counts() : { open: 0, attention: 0 }),
+    enabled: () => prsEnabled,
   },
 );
 homeDir().then((h) => (home = h.replace(/\/$/, ""))).catch(() => {});
@@ -2283,6 +2337,7 @@ invoke<{
   workspaces?: Partial<WorkspaceSettings>;
   notifications?: { enabled?: boolean };
   tasks?: { enabled?: boolean };
+  prs?: { enabled?: boolean | null };
 }>("get_settings")
   .then((loaded) => {
     updateSettings = { check: loaded.updates.check ?? null, channel: loaded.updates.channel ?? null };
@@ -2292,6 +2347,7 @@ invoke<{
     workspaceSettings = { folder_color: loaded.workspaces?.folder_color ?? "" };
     notificationsEnabled = loaded.notifications?.enabled ?? true;
     tasksEnabled = loaded.tasks?.enabled ?? true;
+    prsEnabled = loaded.prs?.enabled ?? true;
     viewer.tasksChanged();
     renderSidebar();
     applyThemeNamed(wantedTheme(themeSettings)).catch(console.error);
@@ -2312,6 +2368,8 @@ function onEvent(payload: FtmEvent) {
     renderSidebar();
   } else if (payload.event === "tasks") {
     onTasks(payload.tasks).catch(console.error);
+  } else if (payload.event === "prs") {
+    onPrs(payload.prs).catch(console.error);
   } else if (payload.event === "show") {
     viewer.open(payload.workspace, payload.path, { focus: false });
     renderSidebar();

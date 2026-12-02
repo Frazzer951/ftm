@@ -72,6 +72,43 @@ pub struct Settings {
     pub workspaces: WorkspaceSettings,
     pub notifications: NotificationSettings,
     pub tasks: TaskSettings,
+    pub prs: PrSettings,
+}
+
+/// The PR manager. Every key is left out of the file while unset, so a settings save from an app that does not know
+/// them leaves them alone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrSettings {
+    /// Off, ftmd stops polling, agents are not told about it, and the hook tracks nothing. Unset means on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Seconds between polls of each open PR; at least `MIN_POLL_SECS`. Unset means `DEFAULT_POLL_SECS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_secs: Option<u64>,
+    /// The `gh` to run. Unset looks on PATH, then in the usual Homebrew and /usr/local places.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gh: Option<String>,
+    /// Which changes are typed into the owning agent's pane. Unset means `pr::DEFAULT_NOTIFY`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<Vec<crate::pr::PrEvent>>,
+}
+
+pub const DEFAULT_POLL_SECS: u64 = 90;
+pub const MIN_POLL_SECS: u64 = 15;
+
+impl PrSettings {
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    pub fn poll_secs(&self) -> u64 {
+        self.poll_secs.unwrap_or(DEFAULT_POLL_SECS).max(MIN_POLL_SECS)
+    }
+
+    pub fn notifies(&self, event: crate::pr::PrEvent) -> bool {
+        self.notify.as_deref().unwrap_or(crate::pr::DEFAULT_NOTIFY).contains(&event)
+    }
 }
 
 /// Desktop notifications: an agent needing input, a new task.
@@ -383,6 +420,17 @@ mod tests {
         std::fs::write(&path, "[updates]\ncheck = false\n").unwrap();
         Settings::default().save(&path).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("[updates]"));
+
+        // An app that never touches [prs] saves without losing it.
+        std::fs::write(&path, "[prs]\npoll_secs = 5\nnotify = [\"merged\"]\n").unwrap();
+        let prs = Settings::load(&path).unwrap().prs;
+        assert_eq!(prs.poll_secs(), MIN_POLL_SECS);
+        assert!(prs.enabled() && prs.notifies(crate::pr::PrEvent::Merged));
+        assert!(!prs.notifies(crate::pr::PrEvent::ChecksFailed));
+        Settings::default().save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().prs, prs);
+        assert!(PrSettings::default().notifies(crate::pr::PrEvent::ChecksFailed));
+        assert_eq!(PrSettings::default().poll_secs(), DEFAULT_POLL_SECS);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

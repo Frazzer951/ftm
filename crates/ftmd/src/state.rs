@@ -7,9 +7,10 @@ use ftm_core::model::{
     Folder, Kind, Layout, NO_COLOR, PaneId, RANDOM_COLOR, SplitDir, Status, Tab, TabId, WORKSPACE_COLORS, Workspace,
     WorkspaceId, Worktree, color_hex, folder_color, workspace_color,
 };
+use ftm_core::pr::Pr;
 use ftm_core::protocol::{
-    Event, FEATURE_CLAUDE_ARGS, FEATURE_FOLDER_COLORS, FEATURE_MOVE, FEATURE_SHOW, FEATURE_SPAWN_COLOR, FEATURE_TASKS,
-    FEATURE_WORKSPACE_COLORS, FEATURE_WORKSPACE_ORDER, Request, Response, SpawnRequest,
+    Event, FEATURE_CLAUDE_ARGS, FEATURE_FOLDER_COLORS, FEATURE_MOVE, FEATURE_PRS, FEATURE_SHOW, FEATURE_SPAWN_COLOR,
+    FEATURE_TASKS, FEATURE_WORKSPACE_COLORS, FEATURE_WORKSPACE_ORDER, Request, Response, SpawnRequest,
 };
 use ftm_core::task::{Task, TaskId, TaskKind, TaskState, clean_text, clean_title, reply_message};
 use ftm_core::{ENV_AGENT_CMD, ENV_NAME, ENV_PANE_ID, ENV_SOCKET, ENV_WORKSPACE_ID, color, paths};
@@ -45,6 +46,8 @@ const CLOSED_TASKS_KEPT: usize = 200;
 /// Claude Code takes a quick burst of input ending in CR as a paste, so the Enter that submits an answer goes in its
 /// own write once the TUI has taken in the text.
 const ANSWER_ENTER_DELAY: Duration = Duration::from_millis(150);
+/// PRs that are merged or closed are kept for `ftm pr ls --all`, up to this many.
+const FINISHED_PRS_KEPT: usize = 200;
 
 pub struct State {
     workspaces: BTreeMap<WorkspaceId, Workspace>,
@@ -57,6 +60,9 @@ pub struct State {
     /// Oldest first.
     tasks: Vec<Task>,
     next_task: TaskId,
+    /// Oldest first.
+    pub(crate) prs: Vec<Pr>,
+    pub(crate) pr_wake: Arc<crate::prs::Wake>,
     panes: HashMap<PaneId, Pane>,
     events: broadcast::Sender<Event>,
     socket: PathBuf,
@@ -212,6 +218,8 @@ struct Saved {
     tasks: Vec<Task>,
     #[serde(default)]
     next_task: TaskId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prs: Vec<Pr>,
 }
 
 /// What the first command in a pane runs before handing over to a login shell.
@@ -238,6 +246,8 @@ impl State {
             workspace_order: Vec::new(),
             tasks: Vec::new(),
             next_task: 1,
+            prs: Vec::new(),
+            pr_wake: Arc::default(),
             panes: HashMap::new(),
             events: broadcast::channel(1024).0,
             holders: paths::holders_dir(&socket),
@@ -283,6 +293,22 @@ impl State {
         self.saver.request();
     }
 
+    pub(crate) fn emit_prs(&mut self) {
+        let finished = self.prs.iter().filter(|p| p.state.finished()).count();
+        let mut excess = finished.saturating_sub(FINISHED_PRS_KEPT);
+        self.prs.retain(|p| {
+            let keep = excess == 0 || !p.state.finished();
+            excess -= usize::from(!keep);
+            keep
+        });
+        let _ = self.events.send(Event::Prs { prs: self.prs.clone() });
+        self.saver.request();
+    }
+
+    pub(crate) fn workspace(&self, id: WorkspaceId) -> Option<&Workspace> {
+        self.workspaces.get(&id)
+    }
+
     fn folders_event(&self) -> Event {
         Event::Folders {
             folders: self.folders.clone(),
@@ -315,7 +341,7 @@ impl State {
     }
 
     fn snapshot(&self) -> Snapshot {
-        let empty = self.workspaces.is_empty() && self.folders.is_empty();
+        let empty = self.workspaces.is_empty() && self.folders.is_empty() && self.prs.is_empty();
         Snapshot {
             changes: self.saver.changes.load(Ordering::SeqCst),
             path: self.state_file.clone(),
@@ -328,6 +354,7 @@ impl State {
                     folder_order: self.folder_order.clone(),
                     tasks: self.tasks.clone(),
                     next_task: self.next_task,
+                    prs: self.prs.clone(),
                 }
             }),
         }
@@ -735,6 +762,7 @@ pub fn load(shared: &Shared) -> Result<()> {
     let State { tasks, workspaces, .. } = &mut *state;
     tasks.retain(|t| workspaces.contains_key(&t.workspace));
     state.next_task = saved.next_task.max(state.tasks.iter().map(|t| t.id + 1).max().unwrap_or(1));
+    state.prs = saved.prs;
     let ids: Vec<WorkspaceId> = state.workspaces.keys().copied().collect();
     for ws in state.workspaces.values_mut() {
         if ws.parent.is_some_and(|p| !ids.contains(&p)) {
@@ -774,6 +802,7 @@ pub fn load(shared: &Shared) -> Result<()> {
     );
     state.emit_workspaces();
     state.emit_tasks();
+    state.emit_prs();
     Ok(())
 }
 
@@ -834,7 +863,7 @@ fn script(startup: Startup, agent: Option<&str>, settings: bool) -> Option<Strin
     }
 }
 
-fn lock(shared: &Shared) -> MutexGuard<'_, State> {
+pub(crate) fn lock(shared: &Shared) -> MutexGuard<'_, State> {
     guard(shared)
 }
 
@@ -1001,6 +1030,7 @@ pub fn subscribe(shared: &Shared) -> (broadcast::Receiver<Event>, Vec<Event>) {
         Event::Tasks {
             tasks: state.tasks.clone(),
         },
+        Event::Prs { prs: state.prs.clone() },
     ];
     replay.extend(state.panes.iter().map(|(id, pane)| Event::Output {
         pane: *id,
@@ -1109,6 +1139,7 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
                 FEATURE_MOVE,
                 FEATURE_SHOW,
                 FEATURE_TASKS,
+                FEATURE_PRS,
             ]
             .map(String::from)
             .to_vec(),
@@ -1203,6 +1234,21 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
         Request::DismissTask { id } => close_task(shared, id, None, TaskState::Dismissed),
         Request::ResolveTask { id, workspace } => close_task(shared, id, workspace, TaskState::Resolved),
         Request::RemoveTask { id, workspace } => remove_task(shared, id, workspace),
+        Request::TrackPr {
+            workspace,
+            repo,
+            number,
+            url,
+            take,
+        } => crate::prs::track(shared, workspace, &repo, number, &url, take),
+        Request::Prs => Ok(Response::Prs {
+            prs: lock(shared).prs.clone(),
+        }),
+        Request::UntrackPr { repo, number, workspace } => crate::prs::untrack(shared, &repo, number, workspace),
+        Request::RefreshPrs => {
+            lock(shared).pr_wake.refresh();
+            Ok(Response::Ok)
+        },
         Request::Capture { pane, raw } => capture(shared, pane, raw),
         Request::Resize { pane, cols, rows } => resize(shared, pane, cols, rows, peer),
         Request::SetStatus { .. } => Err(eyre!("unknown status")),
@@ -1213,7 +1259,7 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
     })
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -1305,19 +1351,42 @@ fn remove_task(shared: &Shared, id: TaskId, workspace: Option<WorkspaceId>) -> R
     Ok(Response::Ok)
 }
 
+/// Why typed text cannot reach an agent as a prompt now.
+pub(crate) enum Unreachable {
+    /// It will be able to later: it is on a prompt in its pane.
+    Busy(String),
+    /// It never will: gone, not an agent, its session ended, or no live pane.
+    Gone(String),
+}
+
+impl Unreachable {
+    pub(crate) fn reason(&self) -> &str {
+        match self {
+            Unreachable::Busy(r) | Unreachable::Gone(r) => r,
+        }
+    }
+}
+
 /// The agent pane an answer goes to, and whether its program takes bracketed paste; refused unless the agent is at a
 /// point where typed text reaches it as a prompt.
 fn answer_target(state: &State, workspace: WorkspaceId) -> Result<(PaneId, bool)> {
-    let ws = state
-        .workspaces
-        .get(&workspace)
-        .ok_or_else(|| eyre!("the workspace that posted it is gone"))?;
+    prompt_target(state, workspace).map_err(|e| eyre!("{}", e.reason()))
+}
+
+pub(crate) fn prompt_target(state: &State, workspace: WorkspaceId) -> Result<(PaneId, bool), Unreachable> {
+    let Some(ws) = state.workspaces.get(&workspace) else {
+        return Err(Unreachable::Gone("the workspace that posted it is gone".into()));
+    };
     let name = ws.display_name();
     if ws.kind != Kind::Agent {
-        bail!("{name} is not an agent workspace, so there is nothing to answer; dismiss it instead");
+        return Err(Unreachable::Gone(format!(
+            "{name} is not an agent workspace, so there is nothing to answer; dismiss it instead"
+        )));
     }
     if ws.status == Status::NeedsInput {
-        bail!("{name} is waiting on a prompt in its pane; answer that first");
+        return Err(Unreachable::Busy(format!(
+            "{name} is waiting on a prompt in its pane; answer that first"
+        )));
     }
     let pane = ws
         .agent_pane
@@ -1329,13 +1398,30 @@ fn answer_target(state: &State, workspace: WorkspaceId) -> Result<(PaneId, bool)
     if matches!(ws.status, Status::Done | Status::Failed)
         && !live.and_then(|(_, p)| p.holder_pid).is_some_and(crate::procs::claude_in_pane)
     {
-        bail!("{name}'s Claude session has ended");
+        return Err(Unreachable::Gone(format!("{name}'s Claude session has ended")));
     }
     match (pane, live) {
-        (None, _) => bail!("{name} has no open pane"),
-        (_, None) => bail!("{name} has no live pane"),
+        (None, _) => Err(Unreachable::Gone(format!("{name} has no open pane"))),
+        (_, None) => Err(Unreachable::Gone(format!("{name} has no live pane"))),
         (_, Some((id, p))) => Ok((id, p.screen.screen().bracketed_paste())),
     }
+}
+
+/// What goes into the pane for `message`: one paste, or one line for a program without bracketed paste.
+fn prompt_text(message: &str, paste: bool) -> String {
+    if paste {
+        format!("\x1b[200~{message}\x1b[201~")
+    } else {
+        message.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Types `message` into `pane` as a prompt: the text, then Enter on its own once the TUI has taken it in. Called
+/// without the state lock, which it takes twice.
+pub(crate) fn type_prompt(shared: &Shared, pane: PaneId, paste: bool, message: &str) -> Result<()> {
+    lock(shared).send_to_holder(pane, Frame::Input(prompt_text(message, paste).into_bytes()))?;
+    std::thread::sleep(ANSWER_ENTER_DELAY);
+    lock(shared).send_to_holder(pane, Frame::Input(b"\r".to_vec()))
 }
 
 /// Types the reply as one paste (Claude Code keeps its newlines and does not submit at each), then Enter on its own.
@@ -1352,12 +1438,7 @@ fn answer_task(shared: &Shared, id: TaskId, answer: &str) -> Result<Response> {
         let workspace = open_task(&mut state, id, None)?.workspace;
         let (pane, paste) = answer_target(&state, workspace)?;
         let task = open_task(&mut state, id, None)?;
-        let message = reply_message(task, answer);
-        let text = if paste {
-            format!("\x1b[200~{message}\x1b[201~")
-        } else {
-            message.split_whitespace().collect::<Vec<_>>().join(" ")
-        };
+        let text = prompt_text(&reply_message(task, answer), paste);
         state.send_to_holder(pane, Frame::Input(text.clone().into_bytes()))?;
         (pane, text)
     };
@@ -1523,6 +1604,22 @@ fn close(shared: &Shared, id: WorkspaceId, remove_worktree: bool) -> Result<Resp
         if state.tasks.iter().any(|t| t.workspace == id) {
             state.tasks.retain(|t| t.workspace != id);
             state.emit_tasks();
+        }
+        if state.prs.iter().any(|p| p.workspace == id && !p.unclaimed) {
+            let heir = ws
+                .parent
+                .and_then(|p| state.workspaces.get(&p))
+                .map(|p| (p.id, p.display_name().to_string()));
+            for pr in state.prs.iter_mut().filter(|p| p.workspace == id) {
+                match &heir {
+                    Some((heir, name)) => {
+                        pr.workspace = *heir;
+                        pr.owner_name = name.clone();
+                    },
+                    None => pr.unclaimed = true,
+                }
+            }
+            state.emit_prs();
         }
         (ws, panes)
     };

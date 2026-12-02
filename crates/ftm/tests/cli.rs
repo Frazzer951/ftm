@@ -124,8 +124,12 @@ fn session_start_tells_fresh_agents_about_tasks_while_they_are_on() {
         "{guide}"
     );
     assert_eq!(session_start(&on, "compact"), "");
-    let off = with_config("tasks-off", Some("[tasks]\nenabled = false\n"));
+    assert!(guide.contains("FTM PR manager"), "{guide}");
+    let off = with_config("tasks-off", Some("[tasks]\nenabled = false\n[prs]\nenabled = false\n"));
     assert_eq!(session_start(&off, "startup"), "");
+    let prs_only = with_config("prs-only", Some("[tasks]\nenabled = false\n"));
+    let out = session_start(&prs_only, "startup");
+    assert!(out.contains("FTM PR manager") && !out.contains("ftm ask"), "{out}");
     let broken = with_config("tasks-broken", Some("[tasks\n"));
     assert!(session_start(&broken, "startup").contains("additionalContext"));
 

@@ -8,8 +8,10 @@ use eyre::{Result, WrapErr, bail};
 use ftm_core::ENV_WORKSPACE_ID;
 use ftm_core::config::Settings;
 use ftm_core::model::{Kind, PaneId, RANDOM_COLOR, Status, WORKSPACE_COLORS, Workspace, WorkspaceId, workspace_color};
+use ftm_core::pr::{Checks, Pr, PrRef, PrState, Review};
 use ftm_core::protocol::{
-    FEATURE_CLAUDE_ARGS, FEATURE_MOVE, FEATURE_SHOW, FEATURE_SPAWN_COLOR, FEATURE_TASKS, Request, Response, SpawnRequest,
+    FEATURE_CLAUDE_ARGS, FEATURE_MOVE, FEATURE_PRS, FEATURE_SHOW, FEATURE_SPAWN_COLOR, FEATURE_TASKS, Request, Response,
+    SpawnRequest,
 };
 use ftm_core::task::{Task, TaskId, TaskKind, TaskState, session_start_output};
 use std::io::Write;
@@ -204,6 +206,11 @@ enum Command {
         #[command(subcommand)]
         action: TaskAction,
     },
+    /// Track pull requests: ftmd polls them with the installed gh and tells the owning agent when one merges
+    Pr {
+        #[command(subcommand)]
+        action: PrAction,
+    },
     /// Run a Claude Code hook (called from the hook settings ftmd gives agents)
     #[command(hide = true)]
     Hook {
@@ -215,6 +222,38 @@ enum Command {
 #[derive(Clone, Copy, ValueEnum)]
 enum HookEvent {
     SessionStart,
+    PostBash,
+}
+
+#[derive(Subcommand)]
+enum PrAction {
+    /// Track a PR for this workspace's agent: its URL, owner/repo#N, or N for the current directory's repo. PRs an
+    /// agent opens with `gh pr create` are tracked without this
+    Track {
+        pr: String,
+        /// The workspace told about changes; defaults to the one this runs in
+        #[arg(long, env = ENV_WORKSPACE_ID)]
+        id: Option<WorkspaceId>,
+        /// Hand an already tracked PR to this workspace
+        #[arg(long)]
+        take: bool,
+    },
+    /// List tracked PRs: open ones, or with --all also the merged and closed ones ftmd keeps
+    Ls {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop tracking a PR
+    Untrack {
+        pr: String,
+        /// An agent workspace may only untrack its own PRs; defaults to the one this runs in
+        #[arg(long, env = ENV_WORKSPACE_ID)]
+        id: Option<WorkspaceId>,
+    },
+    /// Poll every open PR now
+    Refresh,
 }
 
 #[derive(clap::Args)]
@@ -404,6 +443,43 @@ fn main() -> Result<()> {
             session_start();
             return Ok(());
         },
+        Command::Hook {
+            event: HookEvent::PostBash,
+        } => {
+            post_bash();
+            return Ok(());
+        },
+        Command::Pr { action } => {
+            require_feature(FEATURE_PRS, "PR tracking")?;
+            match action {
+                PrAction::Track { pr, id, take } => {
+                    let workspace = id.ok_or_else(|| {
+                        eyre::eyre!("no workspace: pass --id or run inside an FTM workspace (${ENV_WORKSPACE_ID})")
+                    })?;
+                    let (repo, number, url) = resolve_pr(&pr)?;
+                    if !prs_enabled() {
+                        eprintln!("note: the PR manager is off in FTM settings ([prs] enabled), so it is not polled");
+                    }
+                    Request::TrackPr {
+                        workspace,
+                        repo,
+                        number,
+                        url,
+                        take,
+                    }
+                },
+                PrAction::Ls { json, all } => return list_prs(json, all),
+                PrAction::Untrack { pr, id } => {
+                    let (repo, number, _) = resolve_pr(&pr)?;
+                    Request::UntrackPr {
+                        repo,
+                        number,
+                        workspace: id,
+                    }
+                },
+                PrAction::Refresh => Request::RefreshPrs,
+            }
+        },
         Command::Ask {
             title,
             body,
@@ -431,6 +507,7 @@ fn main() -> Result<()> {
         Response::Pong { version, features } => println!("ftmd {version} (features: {})", features.join(", ")),
         Response::Spawned { workspace } => println!("{}", workspace.id),
         Response::Task { task } => println!("{}", task.id),
+        Response::Pr { pr } => println!("tracking {} for {}", pr.key(), pr.owner_name),
         _ => {},
     }
     Ok(())
@@ -441,8 +518,8 @@ fn main() -> Result<()> {
 fn session_start() {
     let input: serde_json::Value =
         serde_json::from_str(&std::io::read_to_string(std::io::stdin()).unwrap_or_default()).unwrap_or_default();
-    let enabled = tasks_enabled();
-    if let Some(out) = session_start_output(input["source"].as_str().unwrap_or("startup"), enabled) {
+    let source = input["source"].as_str().unwrap_or("startup");
+    if let Some(out) = session_start_output(source, tasks_enabled(), prs_enabled()) {
         println!("{out}");
     }
 }
@@ -450,6 +527,143 @@ fn session_start() {
 /// `[tasks] enabled` in the app's config.toml; an unreadable file counts as the default, on.
 fn tasks_enabled() -> bool {
     Settings::load(&ftm_core::paths::settings_path()).map_or(true, |s| s.tasks.enabled)
+}
+
+/// `[prs] enabled` in the app's config.toml; an unreadable file counts as the default, on.
+fn prs_enabled() -> bool {
+    Settings::load(&ftm_core::paths::settings_path()).map_or(true, |s| s.prs.enabled())
+}
+
+/// Tracks the PRs a Bash tool call just created with `gh pr create`, for the agent it ran in. Never fails: a hook's
+/// error would show in the agent's session.
+fn post_bash() {
+    let Some(workspace) = std::env::var(ENV_WORKSPACE_ID)
+        .ok()
+        .and_then(|v| v.parse::<WorkspaceId>().ok())
+    else {
+        return;
+    };
+    let input = std::io::read_to_string(std::io::stdin()).unwrap_or_default();
+    let created = ftm_core::pr::created_by_hook(&input);
+    if created.is_empty() || !prs_enabled() {
+        return;
+    }
+    for pr in created {
+        if let PrRef::Full { repo, number, url } = pr {
+            let _ = client::send(&Request::TrackPr {
+                workspace,
+                repo,
+                number,
+                url,
+                take: false,
+            });
+        }
+    }
+}
+
+/// (repo, number, url) for a PR reference; a bare number is looked up in the current directory's repo with gh.
+fn resolve_pr(s: &str) -> Result<(String, u64, String)> {
+    match ftm_core::pr::parse_ref(s).map_err(|e| eyre::eyre!(e))? {
+        PrRef::Full { repo, number, url } => Ok((repo, number, url)),
+        PrRef::Number(number) => {
+            let out = std::process::Command::new("gh")
+                .args(["repo", "view", "--json", "nameWithOwner,url"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .wrap_err("running gh to find this directory's repo; pass the PR's URL or owner/repo#N instead")?;
+            if !out.status.success() {
+                bail!(
+                    "gh repo view: {}; pass the PR's URL or owner/repo#N instead",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+            let (Some(repo), Some(url)) = (v["nameWithOwner"].as_str(), v["url"].as_str()) else {
+                bail!("gh repo view printed something unexpected");
+            };
+            Ok((
+                repo.to_string(),
+                number,
+                format!("{}/pull/{number}", url.trim_end_matches('/')),
+            ))
+        },
+    }
+}
+
+fn list_prs(json: bool, all: bool) -> Result<()> {
+    let Response::Prs { prs } = client::send(&Request::Prs)? else {
+        bail!("unexpected response from ftmd");
+    };
+    let prs: Vec<Pr> = prs.into_iter().filter(|p| all || !p.state.finished()).collect();
+    let Response::Workspaces { workspaces } = client::send(&Request::List)? else {
+        bail!("unexpected response from ftmd");
+    };
+    let owner = |p: &Pr| {
+        workspaces
+            .iter()
+            .find(|w| w.id == p.workspace && !p.unclaimed)
+            .map(|w| w.display_name().to_string())
+    };
+    if json {
+        let items: Vec<serde_json::Value> = prs
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "repo": p.repo,
+                    "number": p.number,
+                    "url": p.url,
+                    "title": p.title,
+                    "workspace": (!p.unclaimed).then_some(p.workspace),
+                    "agent_name": owner(p),
+                    "owner_name": p.owner_name,
+                    "state": p.state,
+                    "checks": p.checks,
+                    "review": p.review,
+                    "merged_at": p.merged_at,
+                    "tracked_at": p.tracked_at,
+                    "polled_at": p.polled_at,
+                    "error": p.error,
+                    "pending": p.pending,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+    for p in &prs {
+        let state = match p.state {
+            PrState::Unknown => "polling",
+            PrState::Open => "open",
+            PrState::Draft => "draft",
+            PrState::Merged => "merged",
+            PrState::Closed => "closed",
+            PrState::Other => "?",
+        };
+        let checks = match p.checks {
+            Checks::None => "-",
+            Checks::Pending => "pending",
+            Checks::Pass => "pass",
+            Checks::Fail => "FAIL",
+            Checks::Other => "?",
+        };
+        let review = match p.review {
+            Review::None => "-",
+            Review::ReviewRequired => "required",
+            Review::Approved => "approved",
+            Review::ChangesRequested => "CHANGES REQUESTED",
+            Review::Other => "?",
+        };
+        let who = owner(p).unwrap_or_else(|| format!("{}, unclaimed", p.owner_name));
+        println!(
+            "{} {state} checks:{checks} review:{review} [{who}] {}",
+            p.key(),
+            if p.title.is_empty() { &p.url } else { &p.title }
+        );
+        if let Some(e) = &p.error {
+            println!("    ! {e}");
+        }
+    }
+    Ok(())
 }
 
 /// Answering or dismissing is the user's: an agent doing it would approve its own question. Not a security boundary

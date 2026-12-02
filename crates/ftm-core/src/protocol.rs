@@ -2,6 +2,7 @@
 //! After a `Subscribe` request is answered, that connection only carries `Event` lines.
 
 use crate::model::{Folder, Kind, PaneId, SplitDir, Status, Workspace, WorkspaceId};
+use crate::pr::Pr;
 use crate::task::{Task, TaskId, TaskKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -139,6 +140,28 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<WorkspaceId>,
     },
+    /// Starts watching a PR for the agent in `workspace`, answered with `Response::Pr`. Tracking a PR ftmd already
+    /// watches leaves it as it is, unless `take` hands it to `workspace`. ftmd polls it soon after; `gh` is not run
+    /// while answering.
+    TrackPr {
+        workspace: WorkspaceId,
+        repo: String,
+        number: u64,
+        url: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        take: bool,
+    },
+    /// Every PR ftmd keeps, as `Response::Prs`.
+    Prs,
+    /// Stops watching a PR. With `workspace`, an agent workspace is refused another workspace's PR.
+    UntrackPr {
+        repo: String,
+        number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+    },
+    /// Polls every open PR now rather than at its next turn.
+    RefreshPrs,
     /// For `ftm attach`: after `Ok`, the connection carries only `Event::Output` for this pane, starting with a redraw
     /// of its current screen (`reset` set), and ends when the pane does.
     Attach {
@@ -199,6 +222,8 @@ pub const FEATURE_MOVE: &str = "move";
 pub const FEATURE_SHOW: &str = "show";
 /// `Request::PostTask` and the other task requests, `Event::Tasks`.
 pub const FEATURE_TASKS: &str = "tasks";
+/// `Request::TrackPr` and the other PR requests, `Event::Prs`.
+pub const FEATURE_PRS: &str = "prs";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -235,6 +260,12 @@ pub enum Response {
     Tasks {
         tasks: Vec<Task>,
     },
+    Pr {
+        pr: Box<Pr>,
+    },
+    Prs {
+        prs: Vec<Pr>,
+    },
     Ok,
     Error {
         message: String,
@@ -269,6 +300,8 @@ pub enum Event {
     Show { workspace: WorkspaceId, path: PathBuf },
     /// Every task ftmd keeps, oldest first; sent on subscribe and after every change.
     Tasks { tasks: Vec<Task> },
+    /// Every PR ftmd keeps, oldest first; sent on subscribe and after every change.
+    Prs { prs: Vec<Pr> },
     /// An event from a newer ftmd. Never sent.
     #[serde(other)]
     Unknown,

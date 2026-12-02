@@ -101,16 +101,27 @@ After posting, end your turn. The answer arrives as your next prompt, exactly:
 A multi-line answer starts on the line after "A:".
 Routing: technical and design questions go to your leader over SendMessage if you have one, not to ftm ask; approvals relayed over SendMessage get refused, so anything only the user can approve goes through ftm ask. A leader does not re-ask what a worker already asked. Never run ftm task answer or ftm task dismiss yourself: those are the user's."#;
 
-/// The `SessionStart` hook's output for a session starting from `source` (Claude Code's hook input): the guide as
-/// `additionalContext` for a fresh conversation (`startup`, `clear`), nothing when tasks are off or for `resume` and
-/// `compact`, whose conversation already holds it.
-pub fn session_start_output(source: &str, enabled: bool) -> Option<String> {
-    if !enabled || !matches!(source, "startup" | "clear") {
+/// What every agent is told about the PR manager when its session starts, while it is on.
+pub const PR_GUIDE: &str = r#"FTM PR manager: a PR you open with `gh pr create` is tracked for you; FTM polls it and types `[FTM PR merged] <owner/repo#N> <title> — <url>` into this pane when it merges (also `closed without merging`, `checks failed`, `changes requested`). Track a PR opened another way with `ftm pr track <url|owner/repo#N>`; `ftm pr ls` shows checks, review and merge state; `ftm pr untrack <ref>` stops it."#;
+
+/// The `SessionStart` hook's output for a session starting from `source` (Claude Code's hook input): the guides that
+/// are on, as `additionalContext`, for a fresh conversation (`startup`, `clear`); nothing when both are off or for
+/// `resume` and `compact`, whose conversation already holds them.
+pub fn session_start_output(source: &str, tasks: bool, prs: bool) -> Option<String> {
+    if !matches!(source, "startup" | "clear") {
+        return None;
+    }
+    let guide = [(tasks, AGENT_GUIDE), (prs, PR_GUIDE)]
+        .into_iter()
+        .filter_map(|(on, g)| on.then_some(g))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if guide.is_empty() {
         return None;
     }
     Some(
         serde_json::json!({
-            "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": AGENT_GUIDE }
+            "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": guide }
         })
         .to_string(),
     )
@@ -156,14 +167,19 @@ mod tests {
 
     #[test]
     fn the_guide_goes_to_fresh_sessions_while_tasks_are_on() {
-        let out: serde_json::Value = serde_json::from_str(&session_start_output("startup", true).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&session_start_output("startup", true, false).unwrap()).unwrap();
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
         let guide = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
         assert!(guide.contains("[FTM task #N answered] Q: <question> — A: <answer>"));
-        assert!(session_start_output("clear", true).is_some());
-        assert_eq!(session_start_output("resume", true), None);
-        assert_eq!(session_start_output("compact", true), None);
-        assert_eq!(session_start_output("startup", false), None);
+        assert!(!guide.contains("PR manager"));
+        assert!(session_start_output("clear", true, false).is_some());
+        assert_eq!(session_start_output("resume", true, true), None);
+        assert_eq!(session_start_output("compact", true, true), None);
+        assert_eq!(session_start_output("startup", false, false), None);
+        let prs_only = session_start_output("startup", false, true).unwrap();
+        assert!(prs_only.contains("FTM PR manager") && !prs_only.contains("task inbox"));
+        let both = session_start_output("startup", true, true).unwrap();
+        assert!(both.contains("FTM PR manager") && both.contains("task inbox"));
         // The guide quotes the reply format the code produces.
         let mut t = task(TaskKind::Decision);
         t.id = 0;
