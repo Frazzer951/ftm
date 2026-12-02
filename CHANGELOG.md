@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.26] - 2026-12-02
+
+### Daemon
+
+- feat(ftmd): track agent PRs with gh and tell the owner when they change (ftm#140)
+
+### App
+
+- feat(app): PRs tab and sidebar PR badges, desktop notification on merge (ftm#140)
+- style(app): softer PR colors from the theme's palette (ftm#140)
+
 ## [0.1.25] - 2026-11-24
 
 ### App
