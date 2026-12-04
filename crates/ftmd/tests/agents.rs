@@ -969,8 +969,9 @@ fn a_claude_running_without_hooks_still_gets_answers() {
     let fake = root.join("fake-claude");
     write_executable(&fake, TASK_AGENT.as_bytes());
     let live_claude = root.join("claude");
-    // Not a copy of cat: multi-call coreutils (uutils) refuse to run as `claude`.
-    std::fs::copy("/bin/bash", &live_claude).unwrap();
+    // bash, not cat: multi-call coreutils (uutils) refuse to run as `claude`. A link, since newer macOS kills a copy of a
+    // system binary.
+    std::os::unix::fs::symlink("/bin/bash", &live_claude).unwrap();
     let daemon = start_daemon("tasks-live", |c| {
         c.env("FTM_AGENT_CMD", &fake)
             .env("FTM_BIN_DIR", bin.parent().unwrap())

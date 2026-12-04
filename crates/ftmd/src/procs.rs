@@ -282,11 +282,11 @@ mod tests {
             .unwrap()
     }
 
-    /// A copy of bash, which runs under any name: multi-call coreutils (uutils) refuse to run as `claude`, and macOS's
-    /// /bin/sh only starts another shell.
+    /// bash under the name `claude`: multi-call coreutils (uutils) refuse to run as `claude`, macOS's /bin/sh only
+    /// starts another shell, and newer macOS kills a copy of a system binary, which loses Apple's signature.
     fn fake_claude(dir: &Path) -> std::path::PathBuf {
         let claude = dir.join("claude");
-        std::fs::copy("/bin/bash", &claude).unwrap();
+        std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
         claude
     }
 
