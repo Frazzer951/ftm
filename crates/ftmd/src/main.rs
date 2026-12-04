@@ -137,7 +137,6 @@ async fn serve(stream: UnixStream, state: Shared) -> Result<()> {
             },
         };
         if matches!(request, Request::Subscribe) {
-            write_line(&mut write, &Response::Ok).await?;
             return stream_events(&mut write, &state).await;
         }
         if let Request::Attach { pane } = request {
@@ -154,10 +153,13 @@ async fn serve(stream: UnixStream, state: Shared) -> Result<()> {
     Ok(())
 }
 
-/// A subscriber that falls behind the broadcast gets a fresh full replay instead of a gap.
+/// A subscriber that falls behind the broadcast gets a fresh full replay instead of a gap. It is subscribed before
+/// the `Ok`, so an event caused after the client reads the `Ok` reaches it.
 async fn stream_events(write: &mut OwnedWriteHalf, state: &Shared) -> Result<()> {
+    let mut subscribed = state::subscribe(state);
+    write_line(write, &Response::Ok).await?;
     loop {
-        let (mut rx, replay) = state::subscribe(state);
+        let (mut rx, replay) = subscribed;
         for event in &replay {
             write_line(write, event).await?;
         }
@@ -168,6 +170,7 @@ async fn stream_events(write: &mut OwnedWriteHalf, state: &Shared) -> Result<()>
                 Err(RecvError::Closed) => return Ok(()),
             }
         }
+        subscribed = state::subscribe(state);
     }
 }
 
