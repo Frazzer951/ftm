@@ -68,19 +68,17 @@ fn regular(path: &str) -> Result<(PathBuf, Metadata), String> {
 mod tests {
     use super::*;
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ftm-artifacts-{}-{}", std::process::id(), rand_suffix()));
+    /// One per test: tests run in parallel in one process.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ftm-artifacts-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
 
-    fn rand_suffix() -> u128 {
-        std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-    }
-
     #[test]
     fn reads_regular_files_through_symlinks() {
-        let dir = scratch();
+        let dir = scratch("symlinks");
         let file = dir.join("plan.md");
         std::fs::write(&file, "# plan").unwrap();
         let link = dir.join("link.md");
@@ -96,7 +94,7 @@ mod tests {
 
     #[test]
     fn refuses_relative_paths_folders_and_devices() {
-        let dir = scratch();
+        let dir = scratch("refuses");
         assert!(read("plan.md").unwrap_err().contains("not an absolute path"));
         assert!(read(dir.to_str().unwrap()).unwrap_err().contains("not a file"));
         assert!(read("/dev/zero").unwrap_err().contains("not a file"));
