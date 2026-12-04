@@ -16,6 +16,7 @@ use ftm_core::task::{Task, TaskId, TaskKind, TaskState, clean_text, clean_title,
 use ftm_core::{ENV_AGENT_CMD, ENV_NAME, ENV_PANE_ID, ENV_SOCKET, ENV_WORKSPACE_ID, color, paths};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU16;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ pub type Shared = Arc<Mutex<State>>;
 
 const BUFFER_CAP: usize = 1 << 20;
 const SCROLLBACK: usize = 10_000;
-/// The emulator panics wrapping a line on one row, or a double-width character on one column.
+/// The smallest screen a pane keeps, whatever size a client reports.
 const MIN_ROWS: u16 = 2;
 const MIN_COLS: u16 = 2;
 /// Trimming only once the buffer is this far over the cap keeps the per-read cost amortized.
@@ -519,7 +520,7 @@ impl State {
                 holder_socket,
                 holder_pid,
                 buffer: Tail::new(BUFFER_CAP, BUFFER_SLACK),
-                screen: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, TitleWatch::default()),
+                screen: new_screen(rows, cols),
                 startup,
                 exited: false,
                 attachers: Vec::new(),
@@ -632,13 +633,34 @@ fn handshake(stream: &UnixStream) -> Result<(UnixStream, (u16, u16), Vec<u8>)> {
 /// A panic in the emulator would otherwise end the pane's reader and leave the pane frozen; the screen starts over
 /// instead, while the raw output (what the app shows) carries on. Returns false when it had to.
 fn process(id: PaneId, screen: &mut vt100::Parser<TitleWatch>, bytes: &[u8]) -> bool {
-    let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| screen.process(bytes)));
+    recover(id, screen, |screen| screen.process(bytes))
+}
+
+fn recover(id: PaneId, screen: &mut vt100::Parser<TitleWatch>, f: impl FnOnce(&mut vt100::Parser<TitleWatch>)) -> bool {
+    let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(screen)));
     if processed.is_err() {
-        let (rows, cols) = screen.screen().size();
+        let (rows, cols) = size(screen.screen());
         tracing::error!("pane {id}: the terminal emulator panicked; starting its screen over");
-        *screen = vt100::Parser::new_with_callbacks(rows.max(MIN_ROWS), cols.max(MIN_COLS), SCROLLBACK, TitleWatch::default());
+        *screen = new_screen(rows.max(MIN_ROWS), cols.max(MIN_COLS));
     }
     processed.is_ok()
+}
+
+fn new_screen(rows: u16, cols: u16) -> vt100::Parser<TitleWatch> {
+    vt100::Parser::new_with_callbacks(nonzero(rows), nonzero(cols), SCROLLBACK, TitleWatch::default())
+}
+
+fn size(screen: &vt100::Screen) -> (u16, u16) {
+    let (rows, cols) = screen.size();
+    (rows.get(), cols.get())
+}
+
+fn set_size(screen: &mut vt100::Screen, rows: u16, cols: u16) {
+    screen.set_size(nonzero(rows), nonzero(cols));
+}
+
+fn nonzero(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
 #[derive(Debug)]
@@ -924,15 +946,15 @@ fn reconnect(shared: &Shared, id: PaneId) -> Result<Option<UnixStream>> {
     };
     let _ = pane.holder.send(ToHolder::Connected(stream));
     // A resize sent while the holder had hung up may not have reached it.
-    let wanted = pane.screen.screen().size();
+    let wanted = size(pane.screen.screen());
     pane.buffer.clear();
-    pane.screen = vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, TitleWatch::default());
+    pane.screen = new_screen(rows, cols);
     let restarted = state.pane_output(id, &replay, false);
     if let Some(pane) = state.panes.get_mut(&id)
         && (rows, cols) != wanted
         && !pane.exited
     {
-        pane.screen.screen_mut().set_size(wanted.0, wanted.1);
+        set_size(pane.screen.screen_mut(), wanted.0, wanted.1);
         let _ = pane.holder.send(ToHolder::Frame(Frame::Resize {
             rows: wanted.0,
             cols: wanted.1,
@@ -1047,7 +1069,7 @@ pub fn attach(shared: &Shared, pane: PaneId) -> Result<(broadcast::Receiver<Even
     let state = lock(shared);
     let p = state.pane(pane)?;
     let mut screen = b"\x1b[H\x1b[2J".to_vec();
-    screen.extend(p.screen.screen().state_formatted());
+    screen.extend_from_slice(p.screen.screen().state_formatted().as_bytes());
     Ok((state.events.subscribe(), screen))
 }
 
@@ -1055,7 +1077,7 @@ pub fn attach(shared: &Shared, pane: PaneId) -> Result<(broadcast::Receiver<Even
 pub fn attached(shared: &Shared, pane: PaneId, pid: i32) -> Attached {
     if let Ok(p) = lock(shared).pane_mut(pane) {
         if p.attachers.is_empty() {
-            p.restore = Some(p.screen.screen().size());
+            p.restore = Some(size(p.screen.screen()));
         }
         p.attachers.push(pid);
     }
@@ -1098,7 +1120,7 @@ pub fn pane_alive(workspaces: &[Workspace], pane: PaneId) -> bool {
 /// Scrollback lines oldest first, then the visible screen, with trailing blanks trimmed.
 fn screen_text(parser: &mut vt100::Parser<TitleWatch>) -> String {
     let screen = parser.screen_mut();
-    let cols = screen.size().1;
+    let cols = size(screen).1;
     screen.set_scrollback(usize::MAX);
     let mut lines = Vec::new();
     for offset in (1..=screen.scrollback()).rev() {
@@ -1803,8 +1825,8 @@ fn resize(shared: &Shared, pane: PaneId, cols: u16, rows: u16, peer: Option<i32>
     if !p.attachers.is_empty() && !peer.is_some_and(|pid| p.attachers.contains(&pid)) {
         p.restore = Some((rows, cols));
     }
-    let unchanged = p.screen.screen().size() == (rows, cols);
-    p.screen.screen_mut().set_size(rows, cols);
+    let unchanged = size(p.screen.screen()) == (rows, cols);
+    set_size(p.screen.screen_mut(), rows, cols);
     if p.exited {
         return Ok(Response::Ok);
     }
@@ -1822,7 +1844,7 @@ fn nudge(shared: &Shared, state: &State, pane: PaneId) -> Result<()> {
     if p.exited {
         return Ok(());
     }
-    let (rows, cols) = p.screen.screen().size();
+    let (rows, cols) = size(p.screen.screen());
     let cols = if cols > MIN_COLS { cols - 1 } else { cols + 1 };
     state.send_to_holder(pane, Frame::Resize { rows, cols })?;
     let shared = shared.clone();
@@ -1832,7 +1854,7 @@ fn nudge(shared: &Shared, state: &State, pane: PaneId) -> Result<()> {
         if let Ok(p) = state.pane(pane)
             && !p.exited
         {
-            let (rows, cols) = p.screen.screen().size();
+            let (rows, cols) = size(p.screen.screen());
             let _ = state.send_to_holder(pane, Frame::Resize { rows, cols });
         }
     });
@@ -1949,7 +1971,7 @@ mod tests {
 
     #[test]
     fn the_smallest_screen_takes_any_output() {
-        let mut parser = vt100::Parser::new_with_callbacks(MIN_ROWS, MIN_COLS, SCROLLBACK, TitleWatch::default());
+        let mut parser = new_screen(MIN_ROWS, MIN_COLS);
         let stress = "一二三\tabcdefgh\r\n\x1b[2;1H一x一\n\n\x1b[1;2r一一一\x1b[r\x1b[999C一\x1b[999B一\n";
         for _ in 0..3 {
             parser.process(stress.as_bytes());
@@ -1958,9 +1980,11 @@ mod tests {
 
     #[test]
     fn an_emulator_panic_starts_the_screen_over() {
-        let mut screen = vt100::Parser::new_with_callbacks(1, 1, SCROLLBACK, TitleWatch::default());
-        assert!(!process(PaneId::nil(), &mut screen, "一\n一\n".as_bytes()));
-        assert_eq!(screen.screen().size(), (MIN_ROWS, MIN_COLS));
+        let mut screen = new_screen(1, 1);
+        assert!(process(PaneId::nil(), &mut screen, b"before"));
+        assert!(!recover(PaneId::nil(), &mut screen, |_| panic!("emulator bug")));
+        assert_eq!(size(screen.screen()), (MIN_ROWS, MIN_COLS));
+        assert!(!screen.screen().contents().contains("before"));
         assert!(process(PaneId::nil(), &mut screen, b"ok"));
         assert!(screen.screen().contents().contains("ok"));
     }
