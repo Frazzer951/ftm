@@ -10,6 +10,10 @@ on:
       - scripts/**
       - app/src-tauri/tauri*.json
       - app/src-tauri/icons/**
+      - app/src-tauri/Cargo.toml
+      - app/package.json
+      - app/package-lock.json
+      - Cargo.lock
       - .github/workflows/**
 
 concurrency:
