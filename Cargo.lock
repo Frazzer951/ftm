@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "ftm"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "ftm-app"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "core-text",
  "ftm-core",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "ftm-core"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "dirs",
  "serde",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "ftmd"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "base64 0.23.1",
  "eyre",

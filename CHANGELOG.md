@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.1.27] - 2026-12-04
+
+### Daemon
+
+- fix(ftmd): subscribe before acknowledging Subscribe, so an event right after the Ok is not lost (ftm#144)
+- test(ftmd): wait for the prompt before typing in the pty test, so it does not prefix the output (ftm#144)
+- test(ftmd): fake claude with a link to bash, since newer macOS kills a copy (ftm#144)
+
+### App
+
+- test(app): one scratch dir per artifacts test, not one per microsecond (ftm#144)
+
+### Other
+
+- feat: clear merged and closed PRs from the PR pane and ftm pr clear (ftm#142)
+- chore(deps): bump vt100 from 0.16.2 to 0.18.1
+- chore(deps): bump the minor-patch group across 1 directory with 2 updates
+- chore(deps): port ftmd to vt100 0.18
+- chore(deps): bump the minor-patch group across 1 directory with 8 updates
+- chore(deps): bump the minor-patch group across 1 directory with 6 updates
+- chore(deps): update url and cookie for RUSTSEC-2026-0592/0594
+- fix(deps): pin @tauri-apps/api and cli to 2.12 to match the tauri crate
+
 ## [0.1.26] - 2026-12-02
 
 ### Daemon
