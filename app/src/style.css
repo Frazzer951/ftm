@@ -136,6 +136,7 @@ body.resizing-viewer iframe { pointer-events: none; }
 .pr-chip.checks-fail, .pr-chip.review-changes_requested { --tone: var(--danger); }
 .pr-chip.checks-pending, .pr-chip.review-review_required { --tone: var(--warning); }
 .pr .task-error { margin-left: 22px; color: color-mix(in srgb, var(--danger) 70%, var(--text)); }
+.pr-actions { margin: 6px 12px 0; gap: 8px; align-items: center; }
 .pr-badge { --tone: var(--muted); flex: none; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 8px; color: color-mix(in srgb, var(--tone) 70%, var(--text)); background: color-mix(in srgb, var(--tone) 16%, transparent); }
 .pr-badge.urgent { --tone: var(--danger); }
 .task-group { margin-top: 4px; }

@@ -1245,6 +1245,7 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
             prs: lock(shared).prs.clone(),
         }),
         Request::UntrackPr { repo, number, workspace } => crate::prs::untrack(shared, &repo, number, workspace),
+        Request::ClearFinishedPrs { workspace } => crate::prs::clear_finished(shared, workspace),
         Request::RefreshPrs => {
             lock(shared).pr_wake.refresh();
             Ok(Response::Ok)
