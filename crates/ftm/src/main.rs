@@ -252,6 +252,12 @@ enum PrAction {
         #[arg(long, env = ENV_WORKSPACE_ID)]
         id: Option<WorkspaceId>,
     },
+    /// Stop tracking every merged or closed PR
+    Clear {
+        /// An agent workspace only clears its own PRs; defaults to the one this runs in
+        #[arg(long, env = ENV_WORKSPACE_ID)]
+        id: Option<WorkspaceId>,
+    },
     /// Poll every open PR now
     Refresh,
 }
@@ -477,6 +483,7 @@ fn main() -> Result<()> {
                         workspace: id,
                     }
                 },
+                PrAction::Clear { id } => return clear_prs(id),
                 PrAction::Refresh => Request::RefreshPrs,
             }
         },
@@ -588,6 +595,18 @@ fn resolve_pr(s: &str) -> Result<(String, u64, String)> {
             ))
         },
     }
+}
+
+fn clear_prs(workspace: Option<WorkspaceId>) -> Result<()> {
+    let Response::Prs { prs } = client::send(&Request::ClearFinishedPrs { workspace })? else {
+        bail!("unexpected response from ftmd");
+    };
+    match prs.len() {
+        0 => println!("no merged or closed PRs to clear"),
+        1 => println!("cleared 1 merged or closed PR"),
+        n => println!("cleared {n} merged or closed PRs"),
+    }
+    Ok(())
 }
 
 fn list_prs(json: bool, all: bool) -> Result<()> {
