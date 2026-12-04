@@ -160,6 +160,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<WorkspaceId>,
     },
+    /// Stops watching every merged or closed PR, answered with `Response::Prs` holding the ones dropped. With
+    /// `workspace`, an agent workspace only drops its own.
+    ClearFinishedPrs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+    },
     /// Polls every open PR now rather than at its next turn.
     RefreshPrs,
     /// For `ftm attach`: after `Ok`, the connection carries only `Event::Output` for this pane, starting with a redraw
