@@ -369,3 +369,17 @@ pub fn untrack(shared: &Shared, repo: &str, number: u64, workspace: Option<Works
     state.emit_prs();
     Ok(Response::Ok)
 }
+
+pub fn clear_finished(shared: &Shared, workspace: Option<WorkspaceId>) -> Result<Response> {
+    let mut state = lock(shared);
+    let only = workspace.filter(|&w| state.workspace(w).is_some_and(|w| w.kind == Kind::Agent));
+    let (cleared, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.prs)
+        .into_iter()
+        .partition(|p| p.state.finished() && only.is_none_or(|w| w == p.workspace));
+    state.prs = kept;
+    if !cleared.is_empty() {
+        tracing::info!("cleared {} finished PRs", cleared.len());
+        state.emit_prs();
+    }
+    Ok(Response::Prs { prs: cleared })
+}

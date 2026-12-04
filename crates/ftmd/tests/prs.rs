@@ -309,6 +309,15 @@ fn prs_are_polled_and_their_owner_is_told() {
     env.ok(&["pr", "refresh"], None);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(std::fs::read_to_string(gh_dir.join("calls")).unwrap().lines().count(), calls);
+
+    // Clearing drops merged and closed PRs; an agent only clears its own, open ones stay.
+    gh_state(&gh_dir, 6, "OPEN", "pending", "");
+    env.ok(&["pr", "track", "acme/widgets#6"], Some(lead));
+    let bystander = spawn("bystander", None);
+    assert!(env.ok(&["pr", "clear"], Some(bystander)).contains("no merged or closed PRs"));
+    assert!(env.ok(&["pr", "clear"], None).contains("cleared 3 merged or closed PRs"));
+    let left: Vec<u64> = env.prs().iter().map(|p| p.number).collect();
+    assert_eq!(left, [6]);
 }
 
 #[test]

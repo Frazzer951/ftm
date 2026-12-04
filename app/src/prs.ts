@@ -123,6 +123,7 @@ export class PrList<W extends { id: string }> {
   private prs: Pr[] = [];
   private errors = new Map<string, string>();
   private drawn = "";
+  private clearError = "";
   readonly root: HTMLElement;
   private host: PrHost<W>;
 
@@ -158,6 +159,7 @@ export class PrList<W extends { id: string }> {
     const key = JSON.stringify([
       groups.map((g) => [g.workspace, g.ws && [this.host.name(g.ws), this.host.color(g.ws), this.host.dot(g.ws)], g.prs]),
       [...this.errors],
+      this.clearError,
     ]);
     if (key === this.drawn) return;
     this.drawn = key;
@@ -167,7 +169,33 @@ export class PrList<W extends { id: string }> {
       );
       return;
     }
-    this.root.replaceChildren(...groups.map((g) => this.group(g)));
+    this.root.replaceChildren(...this.actions(), ...groups.map((g) => this.group(g)));
+  }
+
+  private actions(): HTMLElement[] {
+    const done = this.shown().filter(finished).length;
+    if (!done && !this.clearError) return [];
+    const row = el("div", "task-actions pr-actions");
+    if (this.clearError) row.append(el("span", "task-error", this.clearError));
+    if (done) {
+      const clear = el("button", "", `Clear ${done} merged/closed`);
+      clear.title = "Stop tracking every merged or closed PR";
+      clear.onclick = () => this.clearFinished(clear);
+      row.append(clear);
+    }
+    return [row];
+  }
+
+  private async clearFinished(button: HTMLButtonElement) {
+    button.disabled = true;
+    this.clearError = "";
+    try {
+      await this.host.request({ op: "clear_finished_prs" });
+    } catch (e) {
+      this.clearError = String(e);
+      button.disabled = false;
+      this.render();
+    }
   }
 
   private group(g: PrGroup<W>): HTMLElement {

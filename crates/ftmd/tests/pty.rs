@@ -38,8 +38,11 @@ fn pty_streams_and_accepts_input() {
     assert!(matches!(events.send(&Request::Subscribe), Response::Ok));
     assert!(matches!(events.line(), Event::Workspaces { .. }));
 
-    req.type_in(pane, "echo \"ftm-$((40+2)) $FTM_PANE_ID $FTM_NAME\"; pwd\n");
-    wait_for_output(&mut events, pane, &format!("ftm-42 {pane} t"));
+    // Input typed before the shell prints its prompt is echoed ahead of it, which leaves the prompt in front of the
+    // next command's first line of output. The quotes keep the echoed input from matching the prompt.
+    req.type_in(pane, "PS1='ftm''> '; echo \"ftm-$((40+2)) $FTM_PANE_ID $FTM_NAME\"; pwd\n");
+    let out = wait_for_output(&mut events, pane, "\nftm> ");
+    assert!(out.contains(&format!("ftm-42 {pane} t")), "{out}");
     assert!(matches!(
         req.send(&Request::Resize {
             pane,
