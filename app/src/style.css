@@ -170,6 +170,9 @@ body.resizing-viewer iframe { pointer-events: none; }
 .task-reply:disabled, .task button:disabled { opacity: 0.5; }
 .task-error { font-size: 11.5px; color: var(--danger); overflow-wrap: anywhere; }
 .task-actions { display: flex; justify-content: flex-end; }
+.task-note { font-size: 11.5px; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere; }
+.task-exited { flex: none; margin-left: 6px; padding: 0 5px; border-radius: 3px; font-size: 10.5px; color: var(--muted); box-shadow: inset 0 0 0 1px var(--border-strong); }
+.task-agent.exited .name { color: var(--muted); }
 .task-actions button { font-size: 11.5px; padding: 1px 8px; }
 .artifact-badge { flex: none; font-size: 12px; line-height: 16px; color: var(--accent); }
 

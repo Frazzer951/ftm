@@ -140,6 +140,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<WorkspaceId>,
     },
+    /// Hands open tasks to the agent in `to`, or with `to` unset to the source's parent, answered with
+    /// `Response::Tasks` holding the moved ones. `ids` names them; empty means every open task of `from`. With
+    /// `from`, every named task must belong to it. A `caller` that is an agent workspace may only move its own tasks.
+    MoveTasks {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<TaskId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<WorkspaceId>,
+    },
     /// Starts watching a PR for the agent in `workspace`, answered with `Response::Pr`. Tracking a PR ftmd already
     /// watches leaves it as it is, unless `take` hands it to `workspace`. ftmd polls it soon after; `gh` is not run
     /// while answering.
@@ -228,6 +241,8 @@ pub const FEATURE_MOVE: &str = "move";
 pub const FEATURE_SHOW: &str = "show";
 /// `Request::PostTask` and the other task requests, `Event::Tasks`.
 pub const FEATURE_TASKS: &str = "tasks";
+/// `Request::MoveTasks`, and tasks of a closed workspace kept with `Task.exited_at`.
+pub const FEATURE_TASK_MOVE: &str = "task_move";
 /// `Request::TrackPr` and the other PR requests, `Event::Prs`.
 pub const FEATURE_PRS: &str = "prs";
 

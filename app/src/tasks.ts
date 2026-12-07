@@ -11,7 +11,21 @@ export interface Task {
   state: "open" | "answered" | "dismissed" | "resolved" | "unknown";
   answer?: string | null;
   closed_at?: number | null;
+  /// The owning agent's display name as of its last post, close or move: its name once the workspace is gone.
+  owner_name?: string | null;
+  owner_spawn_name?: string | null;
+  /// Unix seconds the owning workspace closed; such a task can't be answered until it is moved.
+  exited_at?: number | null;
+  /// The previous owner's name, after `ftm task move`.
+  moved_from?: string | null;
 }
+
+/// What to call the agent that owns `t` when its workspace is not in the tree.
+export const ownerName = (t: Task): string => t.owner_name || "closed workspace";
+
+/// Shown instead of the answer box on an exited agent's task.
+export const exitedNote = (t: Task): string =>
+  `${ownerName(t)} has exited; an answer can't be delivered. Dismiss it, or move it with \`ftm task move ${t.id} --to <workspace>\``;
 
 export interface TaskGroup<W> {
   workspace: string;
