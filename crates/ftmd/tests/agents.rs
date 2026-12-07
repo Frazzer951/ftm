@@ -214,7 +214,7 @@ fn agents_nest_report_status_and_clean_up() {
     assert_eq!(
         ftm(&bin, &socket, &["ping"]),
         format!(
-            "ftmd {} (features: claude_args, workspace_colors, workspace_order, spawn_color, folder_colors, move, show, tasks, prs)",
+            "ftmd {} (features: claude_args, workspace_colors, workspace_order, spawn_color, folder_colors, move, show, tasks, prs, task_move)",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -902,6 +902,9 @@ fn tasks_reach_the_agent_that_posted_them() {
         "state",
         "closed_at",
         "answer",
+        "exited",
+        "exited_at",
+        "moved_from",
     ];
     for item in &json {
         let mut have: Vec<&str> = item.as_object().unwrap().keys().map(String::as_str).collect();
@@ -945,7 +948,7 @@ fn tasks_reach_the_agent_that_posted_them() {
         [plain_ask]
     );
 
-    // Tasks survive a restart, numbering carries on, and closing the workspace drops its tasks.
+    // Tasks survive a restart, numbering carries on, and closing the workspace keeps its tasks, marked exited.
     daemon.restart();
     let kept = tasks(&bin, &socket, true);
     assert_eq!(
@@ -956,7 +959,12 @@ fn tasks_reach_the_agent_that_posted_them() {
     assert!(next.parse::<u64>().unwrap() > ask.max(plain_ask).max(plain_flag).max(flag));
     ftm(&bin, &socket, &["task", "dismiss", &next]);
     ftm(&bin, &socket, &["close", "--id", &plain.to_string()]);
-    assert_eq!(tasks(&bin, &socket, true).iter().map(|t| t.id).collect::<Vec<_>>(), [ask]);
+    let after = tasks(&bin, &socket, true);
+    assert_eq!(
+        after.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [ask, plain_ask, plain_flag, next.parse().unwrap()]
+    );
+    assert!(after.iter().all(|t| t.exited_at.is_some() == (t.workspace == plain)));
     assert!(ftm_err(&bin, &socket, &["ask", " ", "--id", &paste.to_string()]).contains("blank"));
 }
 
@@ -1008,5 +1016,218 @@ fn a_claude_running_without_hooks_still_gets_answers() {
     let want = format!("[FTM task #{} answered] Q: Pick a database — A: yes\r", ask("live"));
     wait_for("the answer to reach the running claude", Duration::from_secs(10), || {
         std::fs::read(out.join("live.typed")).unwrap_or_default() == want.as_bytes()
+    });
+}
+
+/// Runs `ftm` as if from inside workspace `ws` (`FTM_WORKSPACE_ID`), returning success, stdout and stderr.
+fn ftm_in(bin: &Path, socket: &Path, ws: Option<WorkspaceId>, args: &[&str]) -> (bool, String, String) {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).env("FTM_SOCKET", socket).env_remove("FTM_WORKSPACE_ID");
+    if let Some(ws) = ws {
+        cmd.env("FTM_WORKSPACE_ID", ws.to_string());
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn exited_agents_keep_their_tasks_and_tasks_move() {
+    use ftm_core::task::TaskState;
+    let bin = ftm_bin();
+    let root = temp_root("task-move");
+    let out = root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let fake = root.join("fake-claude");
+    write_executable(&fake, TASK_AGENT.as_bytes());
+    let mut daemon = start_daemon("task-move", |c| {
+        c.env("FTM_AGENT_CMD", &fake)
+            .env("FTM_BIN_DIR", bin.parent().unwrap())
+            .env("FAKE_OUT", &out);
+    });
+    let socket = daemon.socket.clone();
+    let path = root.to_str().unwrap();
+    let spawn = |name: &str, parent: Option<WorkspaceId>| -> WorkspaceId {
+        let parent = parent.map(|p| p.to_string());
+        let mut args = vec!["spawn", "agent", "--name", name, "--path", path];
+        if let Some(p) = &parent {
+            args.extend(["--parent", p]);
+        }
+        let id = ftm(&bin, &socket, &args);
+        wait_for(&format!("{name} to post"), Duration::from_secs(20), || {
+            out.join(format!("{name}.ready")).exists()
+        });
+        id.parse().unwrap()
+    };
+    let boss = spawn("paste-boss", None);
+    let a = spawn("paste-a", Some(boss));
+    let b = spawn("paste-b", None);
+    let term: WorkspaceId = ftm(&bin, &socket, &["spawn", "terminal", "--name", "term", "--path", path])
+        .parse()
+        .unwrap();
+    let id_of = |name: &str, kind: &str| -> String {
+        std::fs::read_to_string(out.join(format!("{name}.{kind}")))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let typed = |name: &str| {
+        String::from_utf8_lossy(&std::fs::read(out.join(format!("{name}.typed"))).unwrap_or_default()).into_owned()
+    };
+    let task = |id: &str| {
+        tasks(&bin, &socket, true)
+            .into_iter()
+            .find(|t| t.id.to_string() == id)
+            .unwrap()
+    };
+    let (a_ask, a_flag, b_ask, b_flag) = (
+        id_of("paste-a", "ask"),
+        id_of("paste-a", "flag"),
+        id_of("paste-b", "ask"),
+        id_of("paste-b", "flag"),
+    );
+    let fails = |ws: Option<WorkspaceId>, args: &[&str], why: &str| {
+        let (ok, _, err) = ftm_in(&bin, &socket, ws, args);
+        assert!(!ok && err.contains(why), "ftm {args:?}: {err}");
+    };
+
+    // An agent moves only its own tasks; `parent` is its parent workspace.
+    fails(
+        Some(a),
+        &["task", "move", &b_ask, "--to", "parent"],
+        "only move its own tasks",
+    );
+    fails(
+        Some(a),
+        &["task", "move", "--all", "--id", &b.to_string(), "--to", "parent"],
+        "only move its own tasks",
+    );
+    let (ok, moved, err) = ftm_in(&bin, &socket, Some(a), &["task", "move", &a_ask, "--to", "parent"]);
+    assert!(ok, "{err}");
+    assert_eq!(moved, a_ask);
+    let t = task(&a_ask);
+    assert_eq!((t.workspace, t.moved_from.as_deref()), (boss, Some("paste-a")));
+    // The answer now reaches the new owner's pane.
+    ftm(&bin, &socket, &["task", "answer", &a_ask, "Postgres"]);
+    let want = format!("\x1b[200~[FTM task #{a_ask} answered] Q: Pick a database — A: Postgres\x1b[201~\r");
+    wait_for("the answer to reach the new owner", Duration::from_secs(10), || {
+        typed("paste-boss").contains(&want)
+    });
+    assert!(!typed("paste-a").contains("Postgres"));
+
+    // `--all` moves what is still open, and prints nothing once nothing is left.
+    let (ok, moved, err) = ftm_in(&bin, &socket, Some(a), &["task", "move", "--all", "--to", "parent"]);
+    assert!(ok, "{err}");
+    assert_eq!(moved, a_flag);
+    let (ok, moved, err) = ftm_in(&bin, &socket, Some(a), &["task", "move", "--all", "--to", "parent"]);
+    assert!(ok && moved.is_empty(), "{moved} {err}");
+    fails(None, &["task", "move", &a_ask, "--to", &a.to_string()], "already answered");
+
+    // Targets: an agent other than the source that exists; a parent when asked for one.
+    fails(Some(b), &["task", "move", &b_ask, "--to", "parent"], "no parent workspace");
+    fails(
+        Some(b),
+        &["task", "move", &b_ask, "--to", &term.to_string()],
+        "not an agent workspace",
+    );
+    fails(Some(b), &["task", "move", &b_ask, "--to", &b.to_string()], "already belongs");
+    fails(
+        Some(b),
+        &["task", "move", &b_ask, "--to", &WorkspaceId::new_v4().to_string()],
+        "no workspace",
+    );
+    fails(Some(b), &["task", "move", &b_ask, "--to", "nope"], "workspace id or `parent`");
+    fails(None, &["task", "move", "--all", "--to", "parent"], "no source workspace");
+    fails(
+        None,
+        &["task", "move", &b_ask, "--all", "--to", "parent"],
+        "cannot be used with",
+    );
+    fails(None, &["task", "move", "--to", "parent"], "required");
+    assert_eq!(task(&b_ask).workspace, b, "a refused move changes nothing");
+
+    // A closed agent's tasks stay, marked exited, under its last name.
+    ftm(&bin, &socket, &["close", "--id", &b.to_string()]);
+    let t = task(&b_ask);
+    assert_eq!((t.state, t.workspace), (TaskState::Open, b));
+    assert!(t.exited_at.is_some());
+    let json: Vec<serde_json::Value> = serde_json::from_str(&ftm(&bin, &socket, &["tasks", "--json"])).unwrap();
+    let item = json.iter().find(|t| t["id"].as_u64() == b_ask.parse().ok()).unwrap();
+    assert_eq!(
+        (
+            &item["exited"],
+            &item["agent_name"],
+            &item["agent_spawn_name"],
+            &item["moved_from"]
+        ),
+        (
+            &serde_json::json!(true),
+            &serde_json::json!("paste-b"),
+            &serde_json::json!("paste-b"),
+            &serde_json::Value::Null
+        )
+    );
+    assert!(item["exited_at"].is_u64());
+    let moved_item = json.iter().find(|t| t["id"].as_u64() == a_flag.parse().ok()).unwrap();
+    assert_eq!(
+        (&moved_item["exited"], &moved_item["moved_from"]),
+        (&serde_json::json!(false), &serde_json::json!("paste-a"))
+    );
+    assert!(ftm(&bin, &socket, &["tasks"]).contains(&format!("#{b_ask} decision [paste-b, exited] Pick a database")));
+
+    // It can't be answered, can be dismissed, and survives a restart still exited.
+    fails(
+        None,
+        &["task", "answer", &b_ask, "x"],
+        "paste-b has exited; an answer can't be delivered",
+    );
+    ftm(&bin, &socket, &["task", "dismiss", &b_flag]);
+    assert_eq!(task(&b_flag).state, TaskState::Dismissed);
+    daemon.restart();
+    let t = task(&b_ask);
+    assert!(t.exited_at.is_some() && t.state == TaskState::Open);
+
+    // A task whose workspace is missing from the saved tree is kept and marked too.
+    daemon.stop();
+    let state_dir = daemon.state_home().join("ftm");
+    let file = std::fs::read_dir(&state_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let mut orphan = saved["tasks"][0].clone();
+    orphan["id"] = 999.into();
+    orphan["state"] = "open".into();
+    orphan["workspace"] = WorkspaceId::new_v4().to_string().into();
+    for k in ["exited_at", "owner_name", "owner_spawn_name", "closed_at", "answer"] {
+        orphan.as_object_mut().unwrap().remove(k);
+    }
+    saved["tasks"].as_array_mut().unwrap().push(orphan);
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    daemon.restart();
+    assert!(task("999").exited_at.is_some());
+    fails(
+        None,
+        &["task", "move", "999", "--to", "parent"],
+        "is gone, so it has no parent",
+    );
+
+    // From outside an agent, any open task moves, exited ones included, and it can be answered again.
+    let (ok, moved, err) = ftm_in(&bin, &socket, Some(term), &["task", "move", &b_ask, "--to", &a.to_string()]);
+    assert!(ok, "{err}");
+    assert_eq!(moved, b_ask);
+    let t = task(&b_ask);
+    assert_eq!(
+        (t.workspace, t.exited_at, t.moved_from.as_deref()),
+        (a, None, Some("paste-b"))
+    );
+    ftm(&bin, &socket, &["task", "answer", &b_ask, "SQLite"]);
+    let want = format!("[FTM task #{b_ask} answered] Q: Pick a database — A: SQLite");
+    wait_for("the answer to reach the new owner", Duration::from_secs(10), || {
+        typed("paste-a").contains(&want)
     });
 }

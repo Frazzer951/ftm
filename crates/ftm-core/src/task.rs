@@ -55,6 +55,34 @@ pub struct Task {
     /// Unix seconds it stopped being open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<u64>,
+    /// The owning workspace's display name, as of the last post, close or move: what to call it once it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// The owning workspace's spawn name (`Workspace.name`), kept the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_spawn_name: Option<String>,
+    /// Unix seconds the owning workspace closed. Its task stays listed but cannot be answered until it is moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_at: Option<u64>,
+    /// The previous owner's display name, as of the last `ftm task move`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
+}
+
+impl Task {
+    /// What to call the owning agent: its snapshot name, else the workspace id.
+    pub fn owner_label(&self) -> String {
+        self.owner_name.clone().unwrap_or_else(|| self.workspace.to_string())
+    }
+}
+
+/// Why an answer to an exited agent's task is refused.
+pub fn exited_reason(task: &Task) -> String {
+    format!(
+        "{} has exited; an answer can't be delivered. Dismiss it, or move it with `ftm task move {} --to <workspace>`",
+        task.owner_label(),
+        task.id
+    )
 }
 
 /// At most this many characters of a title are kept.
@@ -95,6 +123,7 @@ pub const AGENT_GUIDE: &str = r#"FTM task inbox: reach the user from this pane w
 - ftm ask "<question>" [--body TEXT | --body-file FILE|-] [--option ANSWER]...  a decision only the user can make: approvals, production or irreversible actions, permission changes, product calls. Prints the task number N.
 - ftm flag "<title>" [--body TEXT | --body-file FILE|-]  an FYI the user should see; no answer expected.
 - ftm tasks [--json] [--all] lists tasks; ftm task done N resolves your own task (run it if you settle the question before the user answers); ftm task rm N deletes it.
+- ftm task move <N>...|--all --to <workspace-id|parent> hands your open tasks to another agent (do it before your workspace closes).
 After posting, end your turn. The answer arrives as your next prompt, exactly:
   [FTM task #N answered] Q: <question> — A: <answer>
   [FTM task #N reply] FYI: <title> — A: <reply>
@@ -143,6 +172,10 @@ mod tests {
             state: TaskState::Open,
             answer: None,
             closed_at: None,
+            owner_name: None,
+            owner_spawn_name: None,
+            exited_at: None,
+            moved_from: None,
         }
     }
 

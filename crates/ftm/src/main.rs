@@ -10,8 +10,8 @@ use ftm_core::config::Settings;
 use ftm_core::model::{Kind, PaneId, RANDOM_COLOR, Status, WORKSPACE_COLORS, Workspace, WorkspaceId, workspace_color};
 use ftm_core::pr::{Checks, Pr, PrRef, PrState, Review};
 use ftm_core::protocol::{
-    FEATURE_CLAUDE_ARGS, FEATURE_MOVE, FEATURE_PRS, FEATURE_SHOW, FEATURE_SPAWN_COLOR, FEATURE_TASKS, Request, Response,
-    SpawnRequest,
+    FEATURE_CLAUDE_ARGS, FEATURE_MOVE, FEATURE_PRS, FEATURE_SHOW, FEATURE_SPAWN_COLOR, FEATURE_TASK_MOVE, FEATURE_TASKS,
+    Request, Response, SpawnRequest,
 };
 use ftm_core::task::{Task, TaskId, TaskKind, TaskState, session_start_output};
 use std::io::Write;
@@ -305,6 +305,22 @@ enum TaskAction {
     Answer { task: TaskId, answer: String },
     /// Put an open task away without answering
     Dismiss { task: TaskId },
+    /// Hand open tasks to another agent workspace, so answers reach it; prints the moved task ids. An agent may only
+    /// move its own tasks
+    Move {
+        /// Tasks to move
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        tasks: Vec<TaskId>,
+        /// Every open task of the source workspace
+        #[arg(long)]
+        all: bool,
+        /// The workspace to take them: its id, or `parent` for the source workspace's parent
+        #[arg(long, value_name = "WORKSPACE_ID|parent")]
+        to: String,
+        /// The source workspace; defaults to the one this runs in
+        #[arg(long)]
+        id: Option<WorkspaceId>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -501,6 +517,7 @@ fn main() -> Result<()> {
                 refuse_from_an_agent()?;
             }
             match action {
+                TaskAction::Move { tasks, all, to, id } => return move_tasks(tasks, all, &to, id),
                 TaskAction::Done { task, id } => Request::ResolveTask { id: task, workspace: id },
                 TaskAction::Rm { task, id } => Request::RemoveTask { id: task, workspace: id },
                 TaskAction::Answer { task, answer } => Request::AnswerTask { id: task, answer },
@@ -738,10 +755,15 @@ fn list_tasks(json: bool, all: bool) -> Result<()> {
         return Ok(());
     }
     for t in &tasks {
-        let from = workspaces
+        let name = workspaces
             .iter()
             .find(|w| w.id == t.workspace)
-            .map_or_else(|| t.workspace.to_string(), |w| w.display_name().to_string());
+            .map_or_else(|| t.owner_label(), |w| w.display_name().to_string());
+        let from = if t.exited_at.is_some() {
+            format!("{name}, exited")
+        } else {
+            name
+        };
         let kind = match t.kind {
             TaskKind::Decision => "decision",
             TaskKind::Flag => "flag",
@@ -759,14 +781,48 @@ fn list_tasks(json: bool, all: bool) -> Result<()> {
     Ok(())
 }
 
+fn move_tasks(tasks: Vec<TaskId>, all: bool, to: &str, id: Option<WorkspaceId>) -> Result<()> {
+    let caller = std::env::var(ENV_WORKSPACE_ID)
+        .ok()
+        .and_then(|v| v.trim().parse::<WorkspaceId>().ok());
+    let to = match to {
+        "parent" => None,
+        id => Some(
+            id.parse::<WorkspaceId>()
+                .map_err(|_| eyre::eyre!("--to takes a workspace id or `parent`, not {id:?}"))?,
+        ),
+    };
+    let from = if all {
+        Some(id.or(caller).ok_or_else(|| {
+            eyre::eyre!("no source workspace: pass --id or run inside an FTM workspace (${ENV_WORKSPACE_ID})")
+        })?)
+    } else {
+        id
+    };
+    require_feature(FEATURE_TASK_MOVE, "moving tasks")?;
+    let Response::Tasks { tasks: moved } = client::send(&Request::MoveTasks {
+        ids: if all { Vec::new() } else { tasks },
+        from,
+        to,
+        caller,
+    })?
+    else {
+        bail!("unexpected response from ftmd");
+    };
+    for t in moved {
+        println!("{}", t.id);
+    }
+    Ok(())
+}
+
 /// One task for `ftm tasks --json`, with every field present (null when unset), so watchers can rely on the shape.
 fn task_json(t: &Task, workspaces: &[Workspace]) -> serde_json::Value {
     let ws = workspaces.iter().find(|w| w.id == t.workspace);
     serde_json::json!({
         "id": t.id,
         "workspace": t.workspace,
-        "agent_name": ws.map(Workspace::display_name),
-        "agent_spawn_name": ws.map(|w| &w.name),
+        "agent_name": ws.map(Workspace::display_name).or(t.owner_name.as_deref()),
+        "agent_spawn_name": ws.map(|w| w.name.as_str()).or(t.owner_spawn_name.as_deref()),
         "kind": t.kind,
         "title": t.title,
         "body": t.body,
@@ -775,6 +831,9 @@ fn task_json(t: &Task, workspaces: &[Workspace]) -> serde_json::Value {
         "state": t.state,
         "closed_at": t.closed_at,
         "answer": t.answer,
+        "exited": t.exited_at.is_some(),
+        "exited_at": t.exited_at,
+        "moved_from": t.moved_from,
     })
 }
 

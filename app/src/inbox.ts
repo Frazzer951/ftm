@@ -1,7 +1,7 @@
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { openableUrl } from "./links.ts";
-import { replyKey, type Task, taskGroups } from "./tasks.ts";
+import { exitedNote, ownerName, replyKey, type Task, taskGroups } from "./tasks.ts";
 
 export interface InboxHost<W> {
   workspaces(): W[];
@@ -84,7 +84,7 @@ export class Inbox<W extends { id: string }> {
       groups.map((g) => [
         g.workspace,
         g.ws && [this.host.name(g.ws), this.host.color(g.ws), this.host.dot(g.ws)],
-        g.tasks.map((t) => t.id),
+        g.tasks.map((t) => [t.id, t.exited_at ?? null, t.moved_from ?? null, t.owner_name ?? null]),
       ]),
       [...this.expanded],
       [...this.pending],
@@ -126,10 +126,17 @@ export class Inbox<W extends { id: string }> {
     }
     const dot = el("span");
     if (ws) Object.assign(dot, this.host.dot(ws));
-    const name = el("span", "name", ws ? this.host.name(ws) : "(closed workspace)");
+    const name = el("span", "name", ws ? this.host.name(ws) : ownerName(tasks[0]));
     agent.append(dot, name);
-    agent.title = "Show this agent";
-    agent.onclick = () => this.host.select(id);
+    if (ws) {
+      agent.title = "Show this agent";
+      agent.onclick = () => this.host.select(id);
+    } else if (tasks.some((t) => t.exited_at)) {
+      const marker = el("span", "task-exited", "exited");
+      marker.title = "This agent's workspace has closed";
+      agent.append(marker);
+      agent.classList.add("exited");
+    }
     group.append(agent, ...tasks.map((t) => this.item(t)));
     return group;
   }
@@ -166,6 +173,7 @@ export class Inbox<W extends { id: string }> {
       head.append(close);
     }
     item.append(head);
+    if (t.moved_from) item.append(el("div", "task-note", `moved from ${t.moved_from}`));
     if (t.body && this.expanded.has(t.id)) {
       const body = el("div", "task-body");
       body.innerHTML = bodyHtml(t.body);
@@ -177,6 +185,19 @@ export class Inbox<W extends { id: string }> {
         if (url) this.host.openUrl(url);
       };
       item.append(body);
+    }
+    if (t.exited_at) {
+      item.classList.add("exited");
+      item.append(el("div", "task-note", exitedNote(t)));
+      const error = this.errors.get(t.id);
+      if (error) item.append(el("div", "task-error", error));
+      const actions = el("div", "task-actions");
+      const dismiss = el("button", "", "Dismiss");
+      dismiss.disabled = busy;
+      dismiss.onclick = () => this.act(t, { op: "dismiss_task", id: t.id });
+      actions.append(dismiss);
+      item.append(actions);
+      return item;
     }
     if (t.options?.length) {
       const options = el("div", "task-options");

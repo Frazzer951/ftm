@@ -10,9 +10,9 @@ use ftm_core::model::{
 use ftm_core::pr::Pr;
 use ftm_core::protocol::{
     Event, FEATURE_CLAUDE_ARGS, FEATURE_FOLDER_COLORS, FEATURE_MOVE, FEATURE_PRS, FEATURE_SHOW, FEATURE_SPAWN_COLOR,
-    FEATURE_TASKS, FEATURE_WORKSPACE_COLORS, FEATURE_WORKSPACE_ORDER, Request, Response, SpawnRequest,
+    FEATURE_TASK_MOVE, FEATURE_TASKS, FEATURE_WORKSPACE_COLORS, FEATURE_WORKSPACE_ORDER, Request, Response, SpawnRequest,
 };
-use ftm_core::task::{Task, TaskId, TaskKind, TaskState, clean_text, clean_title, reply_message};
+use ftm_core::task::{Task, TaskId, TaskKind, TaskState, clean_text, clean_title, exited_reason, reply_message};
 use ftm_core::{ENV_AGENT_CMD, ENV_NAME, ENV_PANE_ID, ENV_SOCKET, ENV_WORKSPACE_ID, color, paths};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -782,7 +782,13 @@ pub fn load(shared: &Shared) -> Result<()> {
     state.workspace_order = workspace_order(saved.workspace_order, &state.workspaces);
     state.tasks = saved.tasks;
     let State { tasks, workspaces, .. } = &mut *state;
-    tasks.retain(|t| workspaces.contains_key(&t.workspace));
+    let now = unix_now();
+    for t in tasks
+        .iter_mut()
+        .filter(|t| t.exited_at.is_none() && !workspaces.contains_key(&t.workspace))
+    {
+        t.exited_at = Some(now);
+    }
     state.next_task = saved.next_task.max(state.tasks.iter().map(|t| t.id + 1).max().unwrap_or(1));
     state.prs = saved.prs;
     let ids: Vec<WorkspaceId> = state.workspaces.keys().copied().collect();
@@ -1162,6 +1168,7 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
                 FEATURE_SHOW,
                 FEATURE_TASKS,
                 FEATURE_PRS,
+                FEATURE_TASK_MOVE,
             ]
             .map(String::from)
             .to_vec(),
@@ -1256,6 +1263,7 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
         Request::DismissTask { id } => close_task(shared, id, None, TaskState::Dismissed),
         Request::ResolveTask { id, workspace } => close_task(shared, id, workspace, TaskState::Resolved),
         Request::RemoveTask { id, workspace } => remove_task(shared, id, workspace),
+        Request::MoveTasks { ids, from, to, caller } => move_tasks(shared, &ids, from, to, caller),
         Request::TrackPr {
             workspace,
             repo,
@@ -1303,9 +1311,10 @@ fn post_task(
     let body = body.map(clean_text).filter(|b| !b.trim().is_empty());
     let options: Vec<String> = options.iter().filter_map(|o| clean_title(o)).collect();
     let mut state = lock(shared);
-    if !state.workspaces.contains_key(&workspace) {
+    let Some(ws) = state.workspaces.get(&workspace) else {
         bail!("no workspace {workspace}");
-    }
+    };
+    let (owner_name, owner_spawn_name) = (ws.display_name().to_string(), ws.name.clone());
     let task = Task {
         id: state.next_task,
         workspace,
@@ -1317,6 +1326,10 @@ fn post_task(
         state: TaskState::Open,
         answer: None,
         closed_at: None,
+        owner_name: Some(owner_name),
+        owner_spawn_name: Some(owner_spawn_name),
+        exited_at: None,
+        moved_from: None,
     };
     state.next_task += 1;
     state.tasks.push(task.clone());
@@ -1372,6 +1385,102 @@ fn remove_task(shared: &Shared, id: TaskId, workspace: Option<WorkspaceId>) -> R
     state.tasks.remove(i);
     state.emit_tasks();
     Ok(Response::Ok)
+}
+
+/// Hands open tasks to another agent (`ftm task move`). Everything is checked before anything moves.
+fn move_tasks(
+    shared: &Shared,
+    ids: &[TaskId],
+    from: Option<WorkspaceId>,
+    to: Option<WorkspaceId>,
+    caller: Option<WorkspaceId>,
+) -> Result<Response> {
+    let mut state = lock(shared);
+    let caller = caller.filter(|c| state.workspaces.get(c).is_some_and(|w| w.kind == Kind::Agent));
+    if let (Some(caller), Some(from)) = (caller, from)
+        && caller != from
+    {
+        bail!("an agent may only move its own tasks");
+    }
+    let picked: Vec<usize> = if ids.is_empty() {
+        let from = from.ok_or_else(|| eyre!("no source workspace: pass task ids or --id"))?;
+        state
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.workspace == from && t.state == TaskState::Open)
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        let mut picked = Vec::new();
+        for &id in ids {
+            let i = state
+                .tasks
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or_else(|| eyre!("no task #{id}"))?;
+            let t = &state.tasks[i];
+            if caller.is_some_and(|c| c != t.workspace) {
+                bail!("task #{id} belongs to another workspace; an agent may only move its own tasks");
+            }
+            if let Some(from) = from
+                && from != t.workspace
+            {
+                bail!("task #{id} does not belong to workspace {from}");
+            }
+            if t.state != TaskState::Open {
+                bail!("task #{id} is already {}", task_state_name(t.state));
+            }
+            if !picked.contains(&i) {
+                picked.push(i);
+            }
+        }
+        picked
+    };
+    if picked.is_empty() {
+        return Ok(Response::Tasks { tasks: Vec::new() });
+    }
+    let parent_of = |ws: WorkspaceId| -> Result<WorkspaceId> {
+        let w = state
+            .workspaces
+            .get(&ws)
+            .ok_or_else(|| eyre!("workspace {ws} is gone, so it has no parent; name the target workspace"))?;
+        w.parent
+            .ok_or_else(|| eyre!("{} has no parent workspace; name the target workspace", w.display_name()))
+    };
+    let mut plan = Vec::with_capacity(picked.len());
+    for &i in &picked {
+        let t = &state.tasks[i];
+        let target = match to {
+            Some(to) => to,
+            None => parent_of(from.unwrap_or(t.workspace))?,
+        };
+        let ws = state.workspaces.get(&target).ok_or_else(|| eyre!("no workspace {target}"))?;
+        if ws.kind != Kind::Agent {
+            bail!("{} is not an agent workspace, so it cannot take tasks", ws.display_name());
+        }
+        if target == t.workspace {
+            bail!("task #{} already belongs to {}", t.id, ws.display_name());
+        }
+        plan.push((i, target, ws.display_name().to_string(), ws.name.clone()));
+    }
+    let mut moved = Vec::with_capacity(plan.len());
+    for (i, target, name, spawn_name) in plan {
+        let previous = state
+            .workspaces
+            .get(&state.tasks[i].workspace)
+            .map(|w| w.display_name().to_string());
+        let t = &mut state.tasks[i];
+        t.moved_from = Some(previous.unwrap_or_else(|| t.owner_label()));
+        t.workspace = target;
+        t.exited_at = None;
+        t.owner_name = Some(name);
+        t.owner_spawn_name = Some(spawn_name);
+        tracing::info!("moved task #{} to {target}", t.id);
+        moved.push(t.clone());
+    }
+    state.emit_tasks();
+    Ok(Response::Tasks { tasks: moved })
 }
 
 /// Why typed text cannot reach an agent as a prompt now.
@@ -1458,7 +1567,11 @@ fn answer_task(shared: &Shared, id: TaskId, answer: &str) -> Result<Response> {
     }
     let (pane, text) = {
         let mut state = lock(shared);
-        let workspace = open_task(&mut state, id, None)?.workspace;
+        let task = open_task(&mut state, id, None)?;
+        if task.exited_at.is_some() {
+            bail!("{}", exited_reason(task));
+        }
+        let workspace = task.workspace;
         let (pane, paste) = answer_target(&state, workspace)?;
         let task = open_task(&mut state, id, None)?;
         let text = prompt_text(&reply_message(task, answer), paste);
@@ -1624,8 +1737,13 @@ fn close(shared: &Shared, id: WorkspaceId, remove_worktree: bool) -> Result<Resp
         let panes: Vec<Pane> = ids.iter().filter_map(|k| state.panes.remove(k)).collect();
         tracing::info!("closing workspace {} ({id}) and its panes {ids:?}", ws.name);
         state.emit_workspaces();
-        if state.tasks.iter().any(|t| t.workspace == id) {
-            state.tasks.retain(|t| t.workspace != id);
+        if state.tasks.iter().any(|t| t.workspace == id && t.exited_at.is_none()) {
+            let now = unix_now();
+            for t in state.tasks.iter_mut().filter(|t| t.workspace == id && t.exited_at.is_none()) {
+                t.exited_at = Some(now);
+                t.owner_name = Some(ws.display_name().to_string());
+                t.owner_spawn_name = Some(ws.name.clone());
+            }
             state.emit_tasks();
         }
         if state.prs.iter().any(|p| p.workspace == id && !p.unclaimed) {
