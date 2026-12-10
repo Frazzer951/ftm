@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.29] - 2026-12-10
+
+### App
+
+- feat(app): show the task number on Tasks panel rows and notifications
+
 ## [0.1.28] - 2026-12-07
 
 ### Other
