@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { exitedNote, ownerName, replyKey, type Task, TaskAlerts, taskGroups } from "../src/tasks.ts";
+import { exitedNote, ownerName, replyKey, type Task, TaskAlerts, taskGroups, taskNotification } from "../src/tasks.ts";
 
 const task = (id: number, workspace: string, extra: Partial<Task> = {}): Task => ({
   id,
@@ -73,4 +73,12 @@ test("tasks from an older ftmd lack the exited fields and alerts ignore a move",
   const alerts = new TaskAlerts();
   alerts.update([task(1, "a")]);
   assert.deepEqual(alerts.update([task(1, "b", { moved_from: "a" })]), []);
+});
+
+test("a task notification carries its number", () => {
+  assert.deepEqual(taskNotification(task(596, "a", { title: "Merge it?" }), "ftm-worker"), {
+    title: "ftm-worker asks",
+    body: "#596 Merge it?",
+  });
+  assert.equal(taskNotification(task(7, "a", { kind: "flag" }), "x").title, "x flagged");
 });
