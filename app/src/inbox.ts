@@ -148,7 +148,8 @@ export class Inbox<W extends { id: string }> {
     const head = el("div", "task-head");
     const icon = el("span", "task-icon", t.kind === "flag" ? "⚑" : "?");
     icon.title = t.kind === "flag" ? "Flag (FYI)" : "Decision";
-    const title = el("span", "task-title", t.title);
+    const title = el("span", "task-title");
+    title.append(el("span", "task-num", `#${t.id}`), t.title);
     title.title = `#${t.id} ${t.title}`;
     head.append(icon, title);
     if (t.body) {

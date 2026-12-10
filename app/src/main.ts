@@ -44,7 +44,7 @@ import { loadSounds, play, type SoundEntry, type SoundSettings } from "./sounds.
 import "./style.css";
 import { Tabs } from "./tabs.ts";
 import { type Pr, PrAlerts, PrList } from "./prs.ts";
-import { type Task, TaskAlerts } from "./tasks.ts";
+import { type Task, TaskAlerts, taskNotification } from "./tasks.ts";
 import { checkStatus, compareVersions, type UpdateCheck, versionNotice } from "./version.ts";
 import { type Stat, Viewer } from "./viewer.ts";
 import { type AppScroll, type AppWheel, appWheel } from "./wheel.ts";
@@ -1410,7 +1410,7 @@ async function onTasks(tasks: Task[]) {
   for (const t of fresh) {
     const ws = workspaces.find((w) => w.id === t.workspace);
     const who = ws ? displayName(ws) : "An agent";
-    sendNotification({ title: `${who} ${t.kind === "flag" ? "flagged" : "asks"}`, body: t.title });
+    sendNotification(taskNotification(t, who));
   }
 }
 

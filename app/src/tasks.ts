@@ -74,3 +74,9 @@ export class TaskAlerts {
 /// What a key in a reply box does: Enter sends, Shift+Enter (or Enter while an IME composes) is left to the textarea.
 export const replyKey = (e: { key: string; shiftKey: boolean; isComposing: boolean }): "send" | null =>
   e.key === "Enter" && !e.shiftKey && !e.isComposing ? "send" : null;
+
+/// The desktop notification for a new task, numbered as `ftm tasks` and agents refer to it.
+export const taskNotification = (t: Task, who: string): { title: string; body: string } => ({
+  title: `${who} ${t.kind === "flag" ? "flagged" : "asks"}`,
+  body: `#${t.id} ${t.title}`,
+});
