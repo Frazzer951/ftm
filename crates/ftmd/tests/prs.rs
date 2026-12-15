@@ -256,6 +256,19 @@ fn prs_are_polled_and_their_owner_is_told() {
         typed("worker") == format!("{merged}{failed}{changes}")
     });
 
+    // While the user is typing in the pane, notifications wait until they stop.
+    gh_state(&gh_dir, 2, "OPEN", "pass", "CHANGES_REQUESTED");
+    env.wait_pr("checks to pass on #2", 2, |p| p.checks == Checks::Pass);
+    env.ok(&["send", &worker.to_string(), "draft"], None);
+    gh_state(&gh_dir, 2, "OPEN", "fail", "CHANGES_REQUESTED");
+    env.wait_pr("checks to fail again", 2, |p| p.checks == Checks::Fail);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(env.pr(2).pending.len(), 1);
+    assert_eq!(typed("worker"), format!("{merged}{failed}{changes}draft"));
+    wait_for("the notification held for typing", Duration::from_secs(20), || {
+        typed("worker") == format!("{merged}{failed}{changes}draft{failed}")
+    });
+
     // gh's error is kept and shown; the PR stays tracked.
     env.ok(&["pr", "track", &url(3)], Some(worker));
     wait_for("the failed poll", Duration::from_secs(15), || env.pr(3).error.is_some());

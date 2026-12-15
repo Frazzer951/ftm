@@ -122,7 +122,7 @@ pub struct Pr {
     /// Why the last poll failed; cleared by the next one that works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Notifications not typed into a pane yet: the agent was busy on a prompt.
+    /// Notifications not typed into a pane yet: the agent was on a prompt, or the user was typing in its pane.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PrEvent>,
 }
