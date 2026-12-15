@@ -47,6 +47,9 @@ const CLOSED_TASKS_KEPT: usize = 200;
 /// Claude Code takes a quick burst of input ending in CR as a paste, so the Enter that submits an answer goes in its
 /// own write once the TUI has taken in the text.
 const ANSWER_ENTER_DELAY: Duration = Duration::from_millis(150);
+/// A message typed into a pane would land in whatever the user is typing there, and its Enter would send their draft
+/// with it, so it waits until this long after their last keystroke.
+const TYPING_HOLD: Duration = Duration::from_secs(5);
 /// PRs that are merged or closed are kept for `ftm pr ls --all`, up to this many.
 const FINISHED_PRS_KEPT: usize = 200;
 
@@ -98,6 +101,8 @@ struct Pane {
     /// The size to go back to once the last attach ends: the pane's size when the first began, or the latest any
     /// other client set since. Other clients (the app) only resize when their own size changes.
     restore: Option<(u16, u16)>,
+    /// The last input from a client, not counting focus and mouse reports.
+    typed_at: Option<Instant>,
 }
 
 enum ToHolder {
@@ -525,6 +530,7 @@ impl State {
                 exited: false,
                 attachers: Vec::new(),
                 restore: None,
+                typed_at: None,
             },
         );
         // Sent once the pane is in a layout (`emit_replay`): a client drops output for panes it does not know.
@@ -1535,8 +1541,51 @@ pub(crate) fn prompt_target(state: &State, workspace: WorkspaceId) -> Result<(Pa
     match (pane, live) {
         (None, _) => Err(Unreachable::Gone(format!("{name} has no open pane"))),
         (_, None) => Err(Unreachable::Gone(format!("{name} has no live pane"))),
+        (_, Some((_, p))) if p.typed_at.is_some_and(|t| t.elapsed() < TYPING_HOLD) => Err(Unreachable::Busy(format!(
+            "someone is typing in {name}'s pane; try again once they stop"
+        ))),
+        (_, Some((_, p))) if has_draft(p.screen.screen()) => Err(Unreachable::Busy(format!(
+            "{name} has a draft in its input box; send or clear it first"
+        ))),
         (_, Some((id, p))) => Ok((id, p.screen.screen().bracketed_paste())),
     }
+}
+
+/// Input that is the user at the keyboard: everything but focus reports and mouse reports (SGR and X10).
+fn is_typing(bytes: &[u8]) -> bool {
+    !(bytes.is_empty()
+        || bytes == b"\x1b[I"
+        || bytes == b"\x1b[O"
+        || bytes.starts_with(b"\x1b[<")
+        || bytes.starts_with(b"\x1b[M"))
+}
+
+/// Whether Claude Code's input box holds text: the rows between the two lowest full-width rules, less the prompt
+/// glyph and the dim placeholder. A screen without that box has no draft.
+fn has_draft(screen: &vt100::Screen) -> bool {
+    let (rows, cols) = size(screen);
+    let text = |row: u16| {
+        (0..cols)
+            .filter_map(move |col| screen.cell(row, col))
+            .filter(|c| !c.dim())
+            .flat_map(|c| c.contents().chars())
+    };
+    let is_rule = |row: u16| {
+        let mut n = 0;
+        for ch in text(row).filter(|c| !c.is_whitespace()) {
+            if ch != '─' {
+                return false;
+            }
+            n += 1;
+        }
+        n * 2 >= usize::from(cols)
+    };
+    let mut rules = (0..rows).rev().filter(|&r| is_rule(r));
+    let (Some(bottom), Some(top)) = (rules.next(), rules.next()) else {
+        return false;
+    };
+    let mut typed = (top + 1..bottom).flat_map(text).filter(|c| !c.is_whitespace());
+    matches!(typed.next(), Some('❯' | '>' | '!' | '#')) && typed.next().is_some()
 }
 
 /// What goes into the pane for `message`: one paste, or one line for a program without bracketed paste.
@@ -1981,9 +2030,13 @@ fn nudge(shared: &Shared, state: &State, pane: PaneId) -> Result<()> {
 
 fn input(shared: &Shared, pane: PaneId, data: &str) -> Result<Response> {
     let bytes = B64.decode(data).wrap_err("input is not base64")?;
-    let state = lock(shared);
-    if state.pane(pane)?.exited {
+    let mut state = lock(shared);
+    let p = state.pane_mut(pane)?;
+    if p.exited {
         return Ok(Response::Ok);
+    }
+    if is_typing(&bytes) {
+        p.typed_at = Some(Instant::now());
     }
     for chunk in bytes.chunks(INPUT_CHUNK) {
         state.send_to_holder(pane, Frame::Input(chunk.to_vec()))?;
@@ -1994,6 +2047,49 @@ fn input(shared: &Shared, pane: PaneId, data: &str) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude Code's input box as it draws it: a grey rule, the prompt, another rule, then the status line.
+    fn claude_screen(prompt: &str) -> vt100::Parser<TitleWatch> {
+        let rule = format!("\x1b[38;2;136;136;136m{}\x1b[39m", "─".repeat(40));
+        let mut p = new_screen(8, 40);
+        p.process(
+            format!("⏺ Done.\r\n\r\n{rule}\r\n{prompt}\r\n{rule}\r\n  ~/dev/ftm │ Opus\r\n  ⏵⏵ auto mode on").as_bytes(),
+        );
+        p
+    }
+
+    #[test]
+    fn drafts_are_found_in_claude_codes_input_box() {
+        let draft = |prompt: &str| has_draft(claude_screen(prompt).screen());
+        assert!(!draft("❯ "));
+        assert!(!draft("❯ \x1b[2mTry \"create a util logging.py that…\"\x1b[22m"));
+        assert!(!draft("! "));
+        assert!(draft("❯ half typed"));
+        assert!(draft("❯ \r\n  second line"));
+        assert!(draft("! ls"));
+        assert!(draft("❯ [Pasted text #1 +20 lines]"));
+    }
+
+    #[test]
+    fn screens_without_an_input_box_have_no_draft() {
+        let mut p = new_screen(8, 40);
+        p.process(b"$ ls\r\nCargo.toml  src\r\n$ half typed");
+        assert!(!has_draft(p.screen()));
+        let mut p = new_screen(8, 40);
+        p.process("a ─── short rule\r\n─────\r\n❯ text\r\n─────".as_bytes());
+        assert!(!has_draft(p.screen()));
+    }
+
+    #[test]
+    fn focus_and_mouse_reports_are_not_typing() {
+        assert!(is_typing(b"x"));
+        assert!(is_typing(b"\r"));
+        assert!(is_typing(b"\x1b[A"));
+        assert!(!is_typing(b"\x1b[I"));
+        assert!(!is_typing(b"\x1b[O"));
+        assert!(!is_typing(b"\x1b[<64;10;5M"));
+        assert!(!is_typing(b"\x1b[M`!!"));
+    }
 
     #[test]
     fn random_colors_cover_the_wheel() {
