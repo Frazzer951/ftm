@@ -214,7 +214,7 @@ fn agents_nest_report_status_and_clean_up() {
     assert_eq!(
         ftm(&bin, &socket, &["ping"]),
         format!(
-            "ftmd {} (features: claude_args, workspace_colors, workspace_order, spawn_color, folder_colors, move, show, tasks, prs, task_move)",
+            "ftmd {} (features: claude_args, workspace_colors, workspace_order, spawn_color, folder_colors, move, show, tasks, prs, task_move, status_since, watch)",
             env!("CARGO_PKG_VERSION")
         )
     );

@@ -1,3 +1,4 @@
+use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -209,6 +210,13 @@ pub struct Workspace {
     pub cwd: PathBuf,
     pub worktree: Option<Worktree>,
     pub status: Status,
+    /// When `status` last changed (or the workspace was spawned, or restored from a state file without it). Unset
+    /// from daemons that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_since: Option<Timestamp>,
+    /// Open inbox tasks this workspace posted (or was handed), as of the list. Unset from daemons that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_tasks: Option<u32>,
     /// The agent finished a turn (or its session) since someone last looked at the workspace; cleared by `MarkSeen`
     /// and when it starts working again.
     #[serde(default)]

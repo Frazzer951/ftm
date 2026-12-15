@@ -6,6 +6,7 @@ mod prs;
 mod state;
 mod trim;
 mod upgrade;
+mod watch;
 mod worktree;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -13,7 +14,8 @@ use eyre::{Result, WrapErr};
 use ftm_core::model::PaneId;
 use ftm_core::{
     paths,
-    protocol::{Event, Request, Response},
+    protocol::{Event, Request, Response, WatchRequest},
+    time::Timestamp,
 };
 use serde::Serialize;
 use state::{Shared, State};
@@ -142,6 +144,9 @@ async fn serve(stream: UnixStream, state: Shared) -> Result<()> {
         if let Request::Attach { pane } = request {
             return stream_pane(&mut lines, &mut write, &state, pane, peer).await;
         }
+        if let Request::Watch(watch) = request {
+            return stream_watch(&mut lines, &mut write, &state, watch).await;
+        }
         // Killing a pane leaves no other trace of who asked.
         if matches!(request, Request::Close { .. } | Request::ClosePane { .. }) {
             tracing::info!("{request:?} from pid {}", peer.map_or("?".into(), |p| p.to_string()));
@@ -219,6 +224,44 @@ async fn stream_pane(
                 Err(RecvError::Lagged(_)) => break,
                 Err(RecvError::Closed) => return Ok(()),
             }
+        }
+    }
+}
+
+/// Ends when the client hangs up. A watcher that falls behind the broadcast compares the current tree instead, so
+/// it misses no change, only the in-between statuses of one.
+async fn stream_watch(
+    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    write: &mut OwnedWriteHalf,
+    state: &Shared,
+    request: WatchRequest,
+) -> Result<()> {
+    let (mut rx, workspaces) = state::watch(state);
+    let mut watcher = watch::Watcher::new(request, workspaces);
+    write_line(write, &Response::Ok).await?;
+    loop {
+        for event in watcher.stale(Timestamp::now()) {
+            write_line(write, &event).await?;
+        }
+        let wait = watcher.next_deadline().map(|deadline| {
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(deadline.secs());
+            at.duration_since(std::time::SystemTime::now()).unwrap_or_default()
+        });
+        let workspaces = tokio::select! {
+            event = rx.recv() => match event {
+                Ok(Event::Workspaces { workspaces }) => workspaces,
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => state::workspaces(state),
+                Err(RecvError::Closed) => return Ok(()),
+            },
+            () = async { tokio::time::sleep(wait.unwrap_or_default()).await }, if wait.is_some() => continue,
+            line = lines.next_line() => match line {
+                Ok(Some(_)) => continue,
+                _ => return Ok(()),
+            },
+        };
+        for event in watcher.update(workspaces, Timestamp::now()) {
+            write_line(write, &event).await?;
         }
     }
 }
