@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.30] - 2026-12-15
+
+### Daemon
+
+- feat(ftmd): hold PR notifications and task answers while the user has a draft
+
 ## [0.1.29] - 2026-12-10
 
 ### App
