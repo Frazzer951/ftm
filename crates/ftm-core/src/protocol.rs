@@ -1,9 +1,11 @@
 //! Newline-delimited JSON over the daemon's Unix socket: one `Request` per line in, one `Response` per line out.
-//! After a `Subscribe` request is answered, that connection only carries `Event` lines.
+//! After a `Subscribe` request is answered, that connection only carries `Event` lines; after `Watch`, only
+//! `WatchEvent` lines.
 
 use crate::model::{Folder, Kind, PaneId, SplitDir, Status, Workspace, WorkspaceId};
 use crate::pr::Pr;
 use crate::task::{Task, TaskId, TaskKind};
+use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -186,6 +188,54 @@ pub enum Request {
     Attach {
         pane: PaneId,
     },
+    /// For `ftm watch`: after `Ok`, the connection carries only `WatchEvent`s, from changes made after the request
+    /// (plus `idle-stale` for agents already idle long enough), until the client hangs up or ftmd exits.
+    Watch(WatchRequest),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchRequest {
+    /// Only workspaces with no parent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top_level: bool,
+    /// Sends `idle-stale` for an agent idle this many seconds with no open task; unset sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_after_secs: Option<u64>,
+    /// Leaves out this workspace's descendants (not the workspace itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_children_of: Option<WorkspaceId>,
+}
+
+/// One line of a `Watch` stream: what happened to which workspace. `name` is what a UI shows
+/// (`Workspace::display_name`); `parent` and `name` of a closed workspace are its last.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchEvent {
+    #[serde(flatten)]
+    pub change: WatchChange,
+    pub id: WorkspaceId,
+    pub name: String,
+    pub parent: Option<WorkspaceId>,
+    pub kind: Kind,
+    /// When ftmd saw it happen.
+    pub at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+pub enum WatchChange {
+    Created,
+    Status {
+        from: Status,
+        to: Status,
+        unseen: bool,
+    },
+    /// Closed by anyone, whatever its kind or whether it had a worktree.
+    Closed,
+    /// An agent idle for the request's `idle_after_secs` with no open task; once per idle period, and again only
+    /// after its status changes and it goes idle anew.
+    IdleStale {
+        since: Timestamp,
+    },
 }
 
 impl Request {
@@ -245,6 +295,10 @@ pub const FEATURE_TASKS: &str = "tasks";
 pub const FEATURE_TASK_MOVE: &str = "task_move";
 /// `Request::TrackPr` and the other PR requests, `Event::Prs`.
 pub const FEATURE_PRS: &str = "prs";
+/// `Workspace.status_since` and `Workspace.open_tasks`.
+pub const FEATURE_STATUS_SINCE: &str = "status_since";
+/// `Request::Watch` and `WatchEvent`.
+pub const FEATURE_WATCH: &str = "watch";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -422,6 +476,54 @@ mod tests {
         assert!(!serde_json::to_string(&folders[0]).unwrap().contains("color"));
         let req: Request = serde_json::from_str(r#"{"op":"set_folder_color","path":"/a"}"#).unwrap();
         assert!(matches!(req, Request::SetFolderColor { color: None, .. }));
+    }
+
+    #[test]
+    fn watch_on_the_wire() {
+        let req: Request = serde_json::from_str(r#"{"op":"watch"}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::Watch(WatchRequest {
+                top_level: false,
+                idle_after_secs: None,
+                exclude_children_of: None
+            })
+        ));
+        let json = serde_json::to_string(&Request::Watch(WatchRequest {
+            top_level: true,
+            idle_after_secs: Some(900),
+            exclude_children_of: None,
+        }))
+        .unwrap();
+        assert_eq!(json, r#"{"op":"watch","top_level":true,"idle_after_secs":900}"#);
+        let event = WatchEvent {
+            change: WatchChange::Status {
+                from: Status::Working,
+                to: Status::NeedsInput,
+                unseen: false,
+            },
+            id: WorkspaceId::nil(),
+            name: "n".into(),
+            parent: None,
+            kind: Kind::Agent,
+            at: Timestamp(0),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"event":"status","from":"working","to":"needs_input","unseen":false,"id":"00000000-0000-0000-0000-000000000000","name":"n","parent":null,"kind":"agent","at":"1970-01-01T00:00:00Z"}"#
+        );
+        assert_eq!(serde_json::from_str::<WatchEvent>(&json).unwrap(), event);
+        let stale = WatchEvent {
+            change: WatchChange::IdleStale { since: Timestamp(0) },
+            ..event
+        };
+        let json = serde_json::to_string(&stale).unwrap();
+        assert!(
+            json.starts_with(r#"{"event":"idle-stale","since":"1970-01-01T00:00:00Z","#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<WatchEvent>(&json).unwrap(), stale);
     }
 
     #[test]

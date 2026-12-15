@@ -171,5 +171,6 @@ FTM_WORKSPACE_ID=$WORKER ./target/debug/ftm ask "Postgres or SQLite?" --option P
 FTM_WORKSPACE_ID=$WORKER ./target/debug/ftm pr track Frazzer951/ftm#1  # an agent's own `gh pr create` is tracked without this
 ./target/debug/ftm pr ls       # checks, review, merged; the owner is told in its pane when it merges
 ./target/debug/ftm ls
+./target/debug/ftm watch --json --idle-after 15m   # created/status/closed/idle-stale, one JSON line each
 ./target/debug/ftm gc          # merged worktrees; --yes removes them and their branches
 ```

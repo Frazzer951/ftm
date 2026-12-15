@@ -45,7 +45,9 @@ Everything a daemon keeps is keyed by its socket, so daemons on different socket
 
 ```
 ftm ping                                      # "ftmd <version>", plus " (features: ...)" when ftmd reports any
-ftm ls [--json]
+ftm ls [--json]                               # --json adds status_since and open_tasks per workspace
+ftm watch [--json] [--top-level] [--idle-after DUR] [--exclude-children-of ID]
+                                              # one line per created/status/closed/idle-stale event until stopped
 ftm spawn terminal|agent [--path P] [--name N] [--worktree BRANCH [--base REF] [--copy-changes]]
                          [--brief FILE] [--parent ID | --detached] [--color NAME|#RRGGBB|random] [-- CLAUDE_ARGS...]
                                               # agent only: after -n, before the brief, e.g. -- --resume ID
@@ -75,6 +77,10 @@ ftm gc [--yes] [--no-fetch]                   # list merged FTM worktrees; --yes
 ```
 
 Planned: `ftm tab`/`ftm split`.
+
+**Status times, open tasks and `ftm watch`.** Every workspace carries `status_since` (RFC 3339 UTC to the second, e.g. `2026-12-15T09:30:00Z`, which jq's `fromdateiso8601` reads) and `open_tasks` (feature `status_since`). ftmd stamps `status_since` at spawn and whenever `status` actually changes (a repeat `SetStatus` with the same status leaves it), and saves it with the tree; a state file from before the field gets the restore time. `open_tasks` is not stored: `List` and every `Workspaces` event count the open tasks whose `workspace` is that one, and a task change sends `Workspaces` too, so it stays current. Both are left out by an older ftmd, so a client tells "unknown" from zero.
+
+`ftm watch` (`Request::Watch`, feature `watch`) turns the connection into a stream like `Subscribe`, but of one `WatchEvent` per change instead of full trees and pane output, so a watcher (Frank's) wakes only for what changed rather than polling `ftm ls`. ftmd keeps the tree as of the request on that connection and compares each later `Workspaces` event with it (`crates/ftmd/src/watch.rs`): a new id is `created`, a missing one `closed` (any kind, worktree or not, with the name and parent it last had), and a different `status` is `status` with `from`, `to` and the new `unseen`. Every event has `event`, `id`, `name` (`title // auto_title // name`), `parent`, `kind` and `at`; a status event's `at` is the new `status_since`. Renames, pins, colors, moves and `unseen` alone are not events. With `idle_after_secs` (`--idle-after 15m`; plain seconds or `s`/`m`/`h`/`d`), an agent whose status is `idle` with no open task for that long gets one `idle-stale` with `since`, its `status_since`; it fires once per idle period, also later when its last open task closes, and again only after its status changes and it goes idle anew. Agents already stale when the watch starts are reported at once, so a restarted watcher re-reports them; nothing else is replayed. `top_level` keeps only workspaces without a parent; `exclude_children_of` drops that workspace's descendants (not itself), judged by the tree the workspace was last seen in. A watcher that falls behind the broadcast compares the current tree instead, so it loses in-between statuses but no workspace. The stream ends when ftmd exits (including a hand-over to a new build); `ftm watch` then exits non-zero, and a watcher should restart it. Without `--json` it prints one readable line per event.
 
 ## Worktree creation
 

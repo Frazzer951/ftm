@@ -11,7 +11,7 @@ use ftm_core::model::{Kind, PaneId, RANDOM_COLOR, Status, WORKSPACE_COLORS, Work
 use ftm_core::pr::{Checks, Pr, PrRef, PrState, Review};
 use ftm_core::protocol::{
     FEATURE_CLAUDE_ARGS, FEATURE_MOVE, FEATURE_PRS, FEATURE_SHOW, FEATURE_SPAWN_COLOR, FEATURE_TASK_MOVE, FEATURE_TASKS,
-    Request, Response, SpawnRequest,
+    FEATURE_WATCH, Request, Response, SpawnRequest, WatchChange, WatchEvent, WatchRequest,
 };
 use ftm_core::task::{Task, TaskId, TaskKind, TaskState, session_start_output};
 use std::io::Write;
@@ -33,6 +33,23 @@ enum Command {
     Ls {
         #[arg(long)]
         json: bool,
+    },
+    /// Stream workspace events as they happen, one per line, until interrupted: created, status (from, to,
+    /// unseen), closed, and with --idle-after idle-stale. Exits non-zero when ftmd ends the stream
+    Watch {
+        /// One JSON object per line
+        #[arg(long)]
+        json: bool,
+        /// Only top-level workspaces
+        #[arg(long)]
+        top_level: bool,
+        /// Report an agent once it has been idle this long with no open task (once per idle period): 900, 900s, 15m,
+        /// 2h or 1d
+        #[arg(long, value_name = "DURATION", value_parser = ftm_core::time::parse_duration)]
+        idle_after: Option<Duration>,
+        /// Leave out this workspace's descendants
+        #[arg(long, value_name = "ID")]
+        exclude_children_of: Option<WorkspaceId>,
     },
     /// Open a terminal or agent workspace
     Spawn {
@@ -341,6 +358,21 @@ fn main() -> Result<()> {
     let request = match Cli::parse().command {
         Command::Ping => Request::Ping,
         Command::Ls { json } => return list(json),
+        Command::Watch {
+            json,
+            top_level,
+            idle_after,
+            exclude_children_of,
+        } => {
+            return watch(
+                json,
+                WatchRequest {
+                    top_level,
+                    idle_after_secs: idle_after.map(|d| d.as_secs()),
+                    exclude_children_of,
+                },
+            );
+        },
         Command::Spawn {
             kind,
             path,
@@ -909,6 +941,34 @@ fn list(json: bool) -> Result<()> {
         print_tree(root, &workspaces, 0);
     }
     Ok(())
+}
+
+fn watch(json: bool, request: WatchRequest) -> Result<()> {
+    require_feature(FEATURE_WATCH, "ftm watch")?;
+    let reader = client::stream(&Request::Watch(request))?;
+    let mut out = std::io::stdout().lock();
+    for line in std::io::BufRead::lines(reader) {
+        let line = line.wrap_err("reading ftmd's stream")?;
+        if json {
+            writeln!(out, "{line}")?;
+        } else if let Ok(event) = serde_json::from_str::<WatchEvent>(&line) {
+            writeln!(out, "{}", watch_line(&event))?;
+        }
+        out.flush()?;
+    }
+    bail!("ftmd ended the watch stream");
+}
+
+fn watch_line(e: &WatchEvent) -> String {
+    let what = match &e.change {
+        WatchChange::Created => "created".to_string(),
+        WatchChange::Status { from, to, unseen } => {
+            format!("status {from:?} -> {to:?}{}", if *unseen { " (unseen)" } else { "" })
+        },
+        WatchChange::Closed => "closed".to_string(),
+        WatchChange::IdleStale { since } => format!("idle-stale (idle since {since})"),
+    };
+    format!("{} {what} {} {:?} {}", e.at, e.name, e.kind, e.id)
 }
 
 fn print_tree(ws: &Workspace, all: &[Workspace], depth: usize) {

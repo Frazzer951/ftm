@@ -10,9 +10,11 @@ use ftm_core::model::{
 use ftm_core::pr::Pr;
 use ftm_core::protocol::{
     Event, FEATURE_CLAUDE_ARGS, FEATURE_FOLDER_COLORS, FEATURE_MOVE, FEATURE_PRS, FEATURE_SHOW, FEATURE_SPAWN_COLOR,
-    FEATURE_TASK_MOVE, FEATURE_TASKS, FEATURE_WORKSPACE_COLORS, FEATURE_WORKSPACE_ORDER, Request, Response, SpawnRequest,
+    FEATURE_STATUS_SINCE, FEATURE_TASK_MOVE, FEATURE_TASKS, FEATURE_WATCH, FEATURE_WORKSPACE_COLORS, FEATURE_WORKSPACE_ORDER,
+    Request, Response, SpawnRequest,
 };
 use ftm_core::task::{Task, TaskId, TaskKind, TaskState, clean_text, clean_title, exited_reason, reply_message};
+use ftm_core::time::Timestamp;
 use ftm_core::{ENV_AGENT_CMD, ENV_NAME, ENV_PANE_ID, ENV_SOCKET, ENV_WORKSPACE_ID, color, paths};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -276,7 +278,17 @@ impl State {
         let order: std::collections::HashSet<&WorkspaceId> = self.workspace_order.iter().collect();
         let listed = self.workspace_order.iter().filter_map(|id| self.workspaces.get(id));
         let rest = self.workspaces.values().filter(|w| !order.contains(&w.id));
-        listed.chain(rest).cloned().collect()
+        let mut open: HashMap<WorkspaceId, u32> = HashMap::new();
+        for t in self.tasks.iter().filter(|t| t.state == TaskState::Open) {
+            *open.entry(t.workspace).or_default() += 1;
+        }
+        listed
+            .chain(rest)
+            .map(|w| Workspace {
+                open_tasks: Some(open.get(&w.id).copied().unwrap_or(0)),
+                ..w.clone()
+            })
+            .collect()
     }
 
     /// Every change goes through here, so it is also where the tree is saved.
@@ -296,7 +308,8 @@ impl State {
         let _ = self.events.send(Event::Tasks {
             tasks: self.tasks.clone(),
         });
-        self.saver.request();
+        // Each workspace's `open_tasks` may have changed with them.
+        self.emit_workspaces();
     }
 
     pub(crate) fn emit_prs(&mut self) {
@@ -780,7 +793,9 @@ pub fn load(shared: &Shared) -> Result<()> {
     let Some(saved) = saved else {
         return Ok(());
     };
-    for ws in saved.workspaces {
+    let restored = Timestamp::now();
+    for mut ws in saved.workspaces {
+        ws.status_since.get_or_insert(restored);
         state.workspaces.insert(ws.id, ws);
     }
     state.folder_order = folder_order(saved.folder_order, &saved.folders);
@@ -834,7 +849,6 @@ pub fn load(shared: &Shared) -> Result<()> {
         "restored {} workspaces, {kept} panes ({dropped} gone)",
         state.workspaces.len()
     );
-    state.emit_workspaces();
     state.emit_tasks();
     state.emit_prs();
     Ok(())
@@ -1075,6 +1089,16 @@ pub fn subscribe(shared: &Shared) -> (broadcast::Receiver<Event>, Vec<Event>) {
     (rx, replay)
 }
 
+/// For `ftm watch`: the tree to compare later `Event::Workspaces` with, taken under the lock like `subscribe`.
+pub fn watch(shared: &Shared) -> (broadcast::Receiver<Event>, Vec<Workspace>) {
+    let state = lock(shared);
+    (state.events.subscribe(), state.list())
+}
+
+pub fn workspaces(shared: &Shared) -> Vec<Workspace> {
+    lock(shared).list()
+}
+
 /// For `ftm attach`: the pane's current screen as escape sequences that redraw it, taken under the lock like
 /// `subscribe`.
 pub fn attach(shared: &Shared, pane: PaneId) -> Result<(broadcast::Receiver<Event>, Vec<u8>)> {
@@ -1175,6 +1199,8 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
                 FEATURE_TASKS,
                 FEATURE_PRS,
                 FEATURE_TASK_MOVE,
+                FEATURE_STATUS_SINCE,
+                FEATURE_WATCH,
             ]
             .map(String::from)
             .to_vec(),
@@ -1289,7 +1315,7 @@ pub fn handle(shared: &Shared, request: Request, peer: Option<i32>) -> Response 
         Request::Capture { pane, raw } => capture(shared, pane, raw),
         Request::Resize { pane, cols, rows } => resize(shared, pane, cols, rows, peer),
         Request::SetStatus { .. } => Err(eyre!("unknown status")),
-        Request::Subscribe | Request::Attach { .. } => Err(eyre!("handled by the connection")),
+        Request::Subscribe | Request::Attach { .. } | Request::Watch(_) => Err(eyre!("handled by the connection")),
     };
     result.unwrap_or_else(|e| Response::Error {
         message: format!("{e:#}"),
@@ -1646,6 +1672,9 @@ fn set_status(ws: &mut Workspace, status: Status, background_agents: u32) {
     } else if matches!(status, Status::Starting | Status::Working | Status::NeedsInput) {
         ws.unseen = false;
     }
+    if ws.status != status {
+        ws.status_since = Some(Timestamp::now());
+    }
     ws.status = status;
     ws.background_agents = background_agents;
 }
@@ -1724,6 +1753,8 @@ fn open_spawned(shared: &Shared, req: &SpawnRequest, created: Option<&worktree::
             cwd,
             worktree,
             status: Status::Starting,
+            status_since: Some(Timestamp::now()),
+            open_tasks: None,
             unseen: false,
             background_agents: 0,
             tabs: Vec::new(),
@@ -1750,7 +1781,7 @@ fn open_spawned(shared: &Shared, req: &SpawnRequest, created: Option<&worktree::
     let ws = state.workspace_mut(id)?;
     // Without its hooks the agent never reports, so there is nothing to wait for.
     if !hooked && req.kind == Kind::Agent {
-        ws.status = Status::Idle;
+        set_status(ws, Status::Idle, 0);
     }
     ws.tabs.push(Tab {
         id: TabId::new_v4(),

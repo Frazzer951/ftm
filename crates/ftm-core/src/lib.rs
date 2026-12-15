@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod repo;
 pub mod task;
 pub mod theme;
+pub mod time;
 
 pub const ENV_SOCKET: &str = "FTM_SOCKET";
 pub const ENV_WORKSPACE_ID: &str = "FTM_WORKSPACE_ID";
