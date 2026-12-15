@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.31] - 2026-12-15
+
+### Other
+
+- feat: status_since and open_tasks in ftm ls, and ftm watch event stream
+
 ## [0.1.30] - 2026-12-15
 
 ### Daemon
