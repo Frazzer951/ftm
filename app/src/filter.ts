@@ -23,17 +23,25 @@ export function filterCounts(list: Row[]): Record<FilterKey, number> {
   return counts;
 }
 
-/// The workspaces `key` matches, and those the sidebar shows for it: the matches and every ancestor of one.
-export function filterRows(list: Row[], key: FilterKey): { hits: Set<string>; shown: Set<string> } {
+/// What the sidebar shows for `key`: `hits` are the workspaces it matches, `full` those plus the `kept` row, and
+/// `shown` adds every ancestor of one. `kept` is the row picked from the filtered list, which stays while it is
+/// selected even if looking at it ended the match, so the list does not shift under the pointer.
+export function filterRows(
+  list: Row[],
+  key: FilterKey,
+  kept: string | null = null,
+): { hits: Set<string>; full: Set<string>; shown: Set<string> } {
   const byId = new Map(list.map((w) => [w.id, w]));
   const hits = new Set(list.filter((w) => keyOf(w) === key).map((w) => w.id));
-  const shown = new Set(hits);
-  for (const id of hits) {
+  const full = new Set(hits);
+  if (kept !== null && byId.has(kept)) full.add(kept);
+  const shown = new Set(full);
+  for (const id of full) {
     let parent = byId.get(id)?.parent;
     while (parent && byId.has(parent) && !shown.has(parent)) {
       shown.add(parent);
       parent = byId.get(parent)?.parent;
     }
   }
-  return { hits, shown };
+  return { hits, full, shown };
 }

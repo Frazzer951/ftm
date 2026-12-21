@@ -42,3 +42,14 @@ test("parents that form a cycle end the walk", () => {
   const { shown } = filterRows([ws("a", "working", "b"), ws("b", "idle", "a")], "working");
   assert.deepEqual([...shown].sort(), ["a", "b"]);
 });
+
+test("a row picked from the list stays, whole and uncounted, with its ancestors", () => {
+  const seen = [ws("lead", "idle"), ws("picked", "idle", "lead"), ws("other", "idle", null, true)];
+  const { hits, full, shown } = filterRows(seen, "unread", "picked");
+  assert.deepEqual([...hits], ["other"]);
+  assert.deepEqual([...full].sort(), ["other", "picked"]);
+  assert.deepEqual([...shown].sort(), ["lead", "other", "picked"]);
+  // One that still matches is not doubled, and one that closed is gone.
+  assert.equal(filterRows(seen, "unread", "other").full.size, 1);
+  assert.deepEqual([...filterRows(seen, "unread", "closed").shown], ["other"]);
+});

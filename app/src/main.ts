@@ -1170,10 +1170,13 @@ window.addEventListener("pointermove", (e) => e.buttons === 0 && release(), true
 
 /// The header's state filter; not saved, so a restart shows everything.
 let stateFilter: FilterKey | null = null;
+/// The row clicked while filtered, until another workspace is selected or the filter changes.
+let keptRow: Id | null = null;
 const filterButtons = new Map<FilterKey, { button: HTMLButtonElement; count: HTMLElement }>();
 
 function setFilter(key: FilterKey | null) {
   stateFilter = key;
+  keptRow = null;
   renderSidebar();
 }
 
@@ -1226,7 +1229,8 @@ function buildSidebar() {
   if (editing && workspaces.some((w) => w.id === editing)) return;
   editing = null;
   if (rowDrag?.moved) return;
-  const filtered: Filtered = stateFilter && filterRows(workspaces, stateFilter);
+  if (keptRow !== selected) keptRow = null;
+  const filtered: Filtered = stateFilter && filterRows(workspaces, stateFilter, keptRow);
   const ids = new Set(workspaces.map((w) => w.id));
   const top = workspaces.filter((w) => (!w.parent || !ids.has(w.parent)) && (!filtered || filtered.shown.has(w.id)));
   const trees = (key: string, list: Workspace[]) =>
@@ -1311,7 +1315,7 @@ function workspaceTree(ws: Workspace, sort: SortMode, filtered: Filtered, depth:
   const li = document.createElement("li");
   const row = workspaceRow(ws, sort === "manual" && !filtered);
   row.style.setProperty("--depth", `${depth}`);
-  row.classList.toggle("context", !!filtered && !filtered.hits.has(ws.id));
+  row.classList.toggle("context", !!filtered && !filtered.full.has(ws.id));
   li.append(row);
   const children = sortWorkspaces(
     workspaces.filter((w) => w.parent === ws.id && (!filtered || filtered.shown.has(w.id))),
@@ -1430,6 +1434,7 @@ function workspaceRow(ws: Workspace, draggable: boolean): HTMLElement {
   row.onclick = () => {
     if (swallowRowClick) return;
     selected = ws.id;
+    if (stateFilter) keptRow = ws.id;
     render();
   };
   row.oncontextmenu = (e) => {
