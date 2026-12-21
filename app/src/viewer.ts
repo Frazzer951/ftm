@@ -1,5 +1,6 @@
 import DOMPurify from "dompurify";
 import { marked } from "marked";
+import { CurrentLoad } from "./loading.ts";
 import { type ArtifactKind, artifactKind, HTML_CSP, markdownCsp, mimeType, resolvePath, withCsp } from "./artifacts.ts";
 
 type Id = string;
@@ -94,6 +95,7 @@ export class Viewer {
   /// Bumped per load, so a slower earlier load never replaces a later one.
   private seq = 0;
   private busy = false;
+  private readonly load = new CurrentLoad();
 
   constructor(
     private readonly host: ViewerHost,
@@ -159,7 +161,7 @@ export class Viewer {
     } else if (!visible) {
       // Out of sight a document stays, but not a video, which would keep the media keys and keep playing.
       if (artifactKind(path) === "video") this.clear();
-    } else if (this.rendered?.ws !== this.shown || this.rendered.path !== path) {
+    } else if ((this.rendered?.ws !== this.shown || this.rendered.path !== path) && !this.load.is(this.shown, path)) {
       this.renderFile(this.shown, path, true).catch(console.error);
     }
     this.schedule();
@@ -234,6 +236,7 @@ export class Viewer {
     this.blobUrl = null;
     this.rendered = null;
     this.doc = null;
+    this.load.end();
   }
 
   /// Reads and renders `path`; `fresh` is a newly opened file, otherwise a reload that keeps the scroll position.
@@ -241,6 +244,7 @@ export class Viewer {
     const kind = artifactKind(path);
     const token = ++this.seq;
     this.busy = true;
+    this.load.start(ws, path);
     const docScroll = fresh ? 0 : (this.doc?.scroll ?? 0);
     try {
       const version = await this.version(path);
@@ -273,7 +277,10 @@ export class Viewer {
       this.body.append(el("p", { className: "message error", textContent: String(e) }));
       this.rendered = { ws, path, version: "error" };
     } finally {
-      if (token === this.seq) this.busy = false;
+      if (token === this.seq) {
+        this.busy = false;
+        this.load.end();
+      }
     }
   }
 
