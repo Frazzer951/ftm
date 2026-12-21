@@ -21,6 +21,7 @@ import {
   WORKSPACE_PALETTE,
 } from "./colors.ts";
 import { artifactKind, fileUrlPath, findPaths, resolvePath, splitLine } from "./artifacts.ts";
+import { PanelDrag } from "./drag.ts";
 import { dropText } from "./drop.ts";
 import { FILTERS, type FilterKey, filterCounts, filterRows } from "./filter.ts";
 import { StatusSounds, statusDot, stillFinished } from "./finish.ts";
@@ -51,6 +52,7 @@ import { type Pr, PrAlerts, PrList } from "./prs.ts";
 import { type Task, TaskAlerts, taskNotification } from "./tasks.ts";
 import { checkStatus, compareVersions, type UpdateCheck, versionNotice } from "./version.ts";
 import { type Stat, Viewer } from "./viewer.ts";
+import { ViewerDock } from "./viewer-dock.ts";
 import { type AppScroll, type AppWheel, appWheel } from "./wheel.ts";
 
 type Id = string;
@@ -967,7 +969,7 @@ const UI_KEY = "ftm.ui";
 
 function saveUi() {
   try {
-    localStorage.setItem(UI_KEY, JSON.stringify({ selected, activeTab: [...activeTab] }));
+    localStorage.setItem(UI_KEY, JSON.stringify({ selected, activeTab: [...activeTab], fileTabs: [...fileTabs] }));
   } catch {
     // Storage is a convenience; losing it only loses the selection.
   }
@@ -979,6 +981,7 @@ function restoreUi(list: Workspace[]) {
     if (!saved) return;
     if (list.some((w) => w.id === saved.selected)) selected = saved.selected;
     for (const [ws, tab] of saved.activeTab ?? []) activeTab.set(ws, tab);
+    for (const ws of saved.fileTabs ?? []) if (list.some((w) => w.id === ws)) fileTabs.add(ws);
   } catch {
     // Ignore a corrupt or missing entry.
   }
@@ -993,6 +996,7 @@ function claimPendingFocus() {
     if (tab) {
       selected = ws.id;
       activeTab.set(ws.id, tab.id);
+      fileTabs.delete(ws.id);
       focused = target;
       pendingFocus = null;
       return;
@@ -1019,6 +1023,7 @@ function render() {
   // Before the sidebar: looking at a file clears its workspace's badge.
   viewer.show(selected);
   side.render();
+  dock.render();
   renderSidebar();
   renderTabs();
   renderPanes();
@@ -1832,10 +1837,15 @@ const viewer = new Viewer(
       else if (openableUrl(url)) invoke("open_url", { url: openableUrl(url) }).catch(console.error);
     },
     openPath: (path) => openPath(selected ?? undefined, path),
-    reveal: (quiet) => side.reveal("file", quiet),
+    reveal: (quiet) => dock.reveal(quiet),
     changed: () => {
+      // A closed file's tab is gone; the next file that arrives on its own must not start in front.
+      if (selected && viewer.path() === null) fileTabs.delete(selected);
       side.render();
+      dock.render();
       renderSidebar();
+      renderTabs();
+      if (dock.place === "tab") renderPanes();
     },
   },
   () => home,
@@ -1843,7 +1853,44 @@ const viewer = new Viewer(
 
 const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
-const side = new Side(
+const viewerTitle = () => ({ text: basename(viewer.path() ?? ""), tooltip: viewer.path() ?? "" });
+
+function viewerMenu(): MenuItem[] {
+  const path = viewer.path();
+  if (!path) return [];
+  const others = viewer.recent().filter((p) => p !== path);
+  return [
+    ["Open in VS Code", () => openPath(undefined, path)],
+    ...dock.moves(),
+    ...others.map((p): MenuItem => [`Show ${basename(p)}`, () => selected && viewer.open(selected, p)]),
+  ];
+}
+
+const panelDrag = new PanelDrag();
+/// Workspaces whose file, docked as a tab, is in front of their terminals.
+const fileTabs = new Set<Id>();
+const fileInFront = () => dock.place === "tab" && viewer.path() !== null && selected !== null && fileTabs.has(selected);
+
+const dock: ViewerDock = new ViewerDock(
+  viewer,
+  { sidebar: $("sidebar"), left: $("dock-left"), tabs: $("tabs"), tab: $("dock-tab"), side: $("side") },
+  panelDrag,
+  {
+    side: () => side,
+    title: viewerTitle,
+    menu: viewerMenu,
+    showMenu,
+    tabInFront: fileInFront,
+    bringTab: (front) => {
+      if (!front) fileTabs.clear();
+      else if (selected) fileTabs.add(selected);
+      render();
+    },
+    changed: () => render(),
+  },
+);
+
+const side: Side = new Side(
   $("side"),
   [
     {
@@ -1851,21 +1898,17 @@ const side = new Side(
       name: "File",
       icon: "file",
       el: viewer.body,
-      available: () => viewer.path() !== null,
-      title: () => ({ text: basename(viewer.path() ?? ""), tooltip: viewer.path() ?? "" }),
+      available: () => dock.place === "right" && viewer.path() !== null,
+      title: viewerTitle,
       count: () => null,
       unread: () => selected !== null && viewer.unread(selected),
       close: () => viewer.close(),
-      menu: () => {
-        const path = viewer.path();
-        if (!path) return [];
-        const others = viewer.recent().filter((p) => p !== path);
-        return [
-          ["Open in VS Code", () => openPath(undefined, path)],
-          ...others.map((p): MenuItem => [`Show ${basename(p)}`, () => selected && viewer.open(selected, p)]),
-        ];
+      menu: viewerMenu,
+      targets: () => dock.targets(),
+      arrive: () => dock.moveTo("right"),
+      shown: (visible) => {
+        if (dock.place === "right") viewer.update(visible);
       },
-      shown: (visible) => viewer.update(visible),
     },
     {
       id: "tasks",
@@ -1901,6 +1944,7 @@ const side = new Side(
       shown: () => {},
     },
   ],
+  panelDrag,
   isMac ? "⌘B" : "Ctrl+Shift+B",
   showMenu,
 );
@@ -2064,7 +2108,7 @@ function renderTabs() {
   nav.replaceChildren();
   const ws = selectedWorkspace();
   if (!ws) return;
-  const current = currentTab();
+  const current = fileInFront() ? undefined : currentTab();
   const list = document.createElement("div");
   list.className = "tab-list";
   ws.tabs.forEach((tab) => {
@@ -2079,16 +2123,61 @@ function renderTabs() {
     b.append(icon("terminal"), label);
     b.onclick = () => {
       activeTab.set(ws.id, tab.id);
+      fileTabs.delete(ws.id);
       render();
     };
     list.append(b);
   });
+  const file = fileTab(ws.id);
+  if (file) list.append(file);
   const add = iconButton("plus", "New tab", "new-tab");
   add.onclick = () => newTab().catch(console.error);
   nav.append(list, add);
   const control = openInControl(ws.cwd);
   if (control) nav.append(control);
   nameTabs();
+}
+
+/// The viewer's tab while it is docked as one: the app's own, unknown to ftmd.
+function fileTab(ws: Id): HTMLElement | null {
+  if (dock.place !== "tab" || viewer.path() === null) return null;
+  const { text, tooltip } = viewerTitle();
+  const front = fileInFront();
+  const tab = document.createElement("div");
+  tab.className = "file-tab";
+  tab.classList.toggle("active", front);
+  const pick = document.createElement("button");
+  pick.type = "button";
+  pick.className = "tab";
+  pick.title = tooltip;
+  if (front) pick.setAttribute("aria-current", "true");
+  const label = document.createElement("span");
+  label.className = "label";
+  label.textContent = text;
+  pick.append(icon("file"), label);
+  if (viewer.unread(ws)) {
+    const mark = document.createElement("span");
+    mark.className = "side-new";
+    mark.title = "Not looked at yet";
+    pick.append(mark);
+  }
+  pick.onclick = () => {
+    if (!panelDrag.swallowClick) dock.reveal(false);
+  };
+  dock.makeDraggable(pick, renderTabs);
+  tab.append(pick);
+  if (front) {
+    const more = iconButton("more", "File menu");
+    more.onclick = () => dock.openMenu(more);
+    const close = iconButton("close", "Close the file", "", 13);
+    close.onclick = () => viewer.close();
+    tab.append(more, close);
+  }
+  tab.oncontextmenu = (e) => {
+    e.preventDefault();
+    showMenu(e.clientX, e.clientY, [...viewerMenu(), ["Close", () => viewer.close()]]);
+  };
+  return tab;
 }
 
 /// Names the tabs on screen after the program in their first pane, by number while it has not said.
@@ -2144,6 +2233,8 @@ function renderPanes() {
     }
   }
   shownPanes = new Set(tab ? panesOf(tab.layout) : []);
+  // The file's tab lies over the panes, which keep their size; typing must not reach them.
+  $("panes").inert = fileInFront();
   if (!tab) return;
   const panes = panesOf(tab.layout);
   if (!focused || !panes.includes(focused)) focused = panes[0];
@@ -2153,7 +2244,7 @@ function renderPanes() {
     // A reply being typed in the Tasks panel keeps its focus through the redraw every status change brings.
     const active = document.activeElement;
     const typing = active instanceof HTMLTextAreaElement && !$("panes").contains(active);
-    if (!editing && !typing && focused) views.get(focused)?.term.focus();
+    if (!editing && !typing && !fileInFront() && focused) views.get(focused)?.term.focus();
   });
 }
 
@@ -2287,7 +2378,7 @@ function shortcut(e: KeyboardEvent) {
         : key === "e" && !isMac
           ? () => split("column")
           : key === "w"
-            ? closePane
+            ? () => (fileInFront() ? viewer.close() : closePane())
             : key === "b"
               ? () => side.toggle()
               : null;

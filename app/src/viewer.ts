@@ -78,7 +78,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string,
   return e;
 }
 
-/// Shows a workspace's artifact (markdown, HTML, images and video) in the right side's file panel. One element, its
+/// Shows a workspace's artifact (markdown, HTML, images and video) wherever it is docked. One element, its
 /// contents swapped as the selected workspace changes; each workspace remembers its file and its recent ones.
 export class Viewer {
   readonly body: HTMLElement = el("div", { className: "body" });
@@ -96,6 +96,8 @@ export class Viewer {
   private seq = 0;
   private busy = false;
   private readonly load = new CurrentLoad();
+  /// Where a document was scrolled to when it moved, for its next render.
+  private resume: { path: string; scroll: number } | null = null;
 
   constructor(
     private readonly host: ViewerHost,
@@ -125,6 +127,18 @@ export class Viewer {
     if (ws === this.shown) return;
     this.shown = ws;
     if (this.current()?.unread) this.host.reveal(true);
+  }
+
+  /// Moves the viewer to another part of the window. A frame reloads when it moves, so the contents are let go first
+  /// and rendered again when next on screen, a markdown document where it was scrolled to.
+  relocate(parent: HTMLElement) {
+    if (this.body.parentElement === parent) return;
+    if (this.rendered && this.doc) this.resume = { path: this.rendered.path, scroll: this.doc.scroll };
+    this.seq++;
+    this.busy = false;
+    this.clear();
+    this.body.removeAttribute("style");
+    parent.append(this.body);
   }
 
   /// The shown workspace's file.
@@ -245,7 +259,9 @@ export class Viewer {
     const token = ++this.seq;
     this.busy = true;
     this.load.start(ws, path);
-    const docScroll = fresh ? 0 : (this.doc?.scroll ?? 0);
+    const resumed = this.resume?.path === path ? this.resume.scroll : 0;
+    this.resume = null;
+    const docScroll = fresh ? resumed : (this.doc?.scroll ?? 0);
     try {
       const version = await this.version(path);
       let node: HTMLElement;
@@ -291,6 +307,8 @@ export class Viewer {
       const media = kind === "image" ? el("img", { alt: basename(path) }) : el("video", { controls: true, preload: "metadata" });
       const box = el("div", { className: `media ${kind}` }, media);
       media.addEventListener("error", () => {
+        // Dropped before it was shown, its Blob URL already revoked.
+        if (!box.isConnected) return;
         const err = media instanceof HTMLVideoElement ? media.error : null;
         const why = err ? `${err.code} ${err.message}`.trim() : "unknown";
         console.error(`viewer: cannot show ${path}: ${why}`);

@@ -173,6 +173,3 @@ export function dropZones(others: { id: PanelId; name: string; top: number; bott
   }
   return zones;
 }
-
-export const zoneAt = <Z extends { top: number; bottom: number }>(zones: Z[], y: number): Z | undefined =>
-  zones.find((z) => y >= z.top && y < z.bottom);

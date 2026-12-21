@@ -13,11 +13,15 @@
         <span class="actions"><button id="open-settings" class="icon-button" data-icon="settings" title="Settings" aria-label="Settings"></button><button id="add" class="icon-button" data-icon="plus" title="New workspace" aria-label="New workspace"></button></span>
       </header>
       <div id="sections"></div>
+      <section id="dock-left" hidden></section>
       <div id="sidebar-resize" title="Drag to resize, double-click to reset"></div>
     </aside>
     <main>
       <nav id="tabs"></nav>
-      <section id="panes"></section>
+      <div id="content">
+        <section id="panes"></section>
+        <section id="dock-tab" hidden></section>
+      </div>
     </main>
     <aside id="side" hidden></aside>
     <div id="parking"></div>

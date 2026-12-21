@@ -1,3 +1,4 @@
+import type { DropTarget, PanelDrag } from "./drag.ts";
 import { icon, iconButton, type IconName } from "./icons.ts";
 import {
   activate,
@@ -14,8 +15,6 @@ import {
   setCollapsed,
   splitGroup,
   visibleGroups,
-  type Zone,
-  zoneAt,
 } from "./panels.ts";
 import { tabTarget } from "./tabs.ts";
 
@@ -26,7 +25,7 @@ export interface SidePanel {
   id: PanelId;
   name: string;
   icon: IconName;
-  /// The panel's contents. Never moved in the DOM, which would reload a frame and drop focus.
+  /// The panel's contents. The side never moves them in the DOM, which would reload a frame and drop focus.
   el: HTMLElement;
   /// Whether the panel exists right now; one that does not keeps its place.
   available(): boolean;
@@ -38,6 +37,10 @@ export interface SidePanel {
   unread(): boolean;
   close?(): void;
   menu(): MenuItem[];
+  /// Places outside the side the panel can be dragged to.
+  targets?(): DropTarget[];
+  /// The panel is being dropped on the side, perhaps from elsewhere.
+  arrive?(): void;
   /// Told on every render whether the contents are on screen.
   shown(visible: boolean): void;
 }
@@ -80,18 +83,16 @@ export class Side {
   private layout: Layout;
   private drawn = "";
   private readonly strip = div("side-strip");
-  private readonly overlay = div("side-drop");
   private heads: HTMLElement[] = [];
   /// A press or drag in a header is under way: rebuilding the header would drop its click or its pointer capture.
   private held = false;
-  private drag: { id: PanelId; name: string; x: number; y: number; moved: boolean; zones: Zone[]; zone?: Zone } | null = null;
-  private swallowClick = false;
   /// The reply box that had the keyboard when its panel left the screen.
   private parked: { id: PanelId; task: string; start: number; end: number } | null = null;
 
   constructor(
     private readonly root: HTMLElement,
     private readonly panels: SidePanel[],
+    private readonly drag: PanelDrag,
     private readonly shortcut: string,
     private readonly showMenu: (x: number, y: number, items: MenuItem[]) => void,
   ) {
@@ -100,29 +101,27 @@ export class Side {
     const resize = div("resize");
     resize.title = "Drag to resize, double-click to reset";
     this.setupResize(resize);
-    this.overlay.hidden = true;
-    root.replaceChildren(resize, this.strip, ...panels.map((p) => p.el), this.overlay);
+    // One already in the window is docked by its owner, on this side or elsewhere.
+    root.append(resize, this.strip, ...panels.filter((p) => !p.el.parentElement).map((p) => p.el));
     const release = () => {
-      if (!this.held || this.drag?.moved) return;
+      if (!this.held || this.drag.active) return;
       this.held = false;
-      this.drag = null;
       // After the click the release brings.
       setTimeout(() => this.render());
     };
     window.addEventListener("pointerup", release);
     window.addEventListener("pointercancel", release);
     window.addEventListener("blur", release);
-    window.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || !this.drag?.moved) return;
-      e.preventDefault();
-      e.stopPropagation();
-      this.endDrag(false);
-    }, true);
   }
 
   /// Hides or shows the whole side.
   toggle() {
     this.set({ ...this.layout, hidden: !this.layout.hidden });
+  }
+
+  /// Whether its panels, not just the strip, are on screen.
+  get open(): boolean {
+    return !this.root.hidden && !this.layout.hidden;
   }
 
   /// See `reveal` in panels.ts.
@@ -147,6 +146,8 @@ export class Side {
     const shown = new Map(hidden ? [] : groups.flatMap((g, i) => (g.collapsed ? [] : [[g.active, i] as const])));
     this.parkFocus(shown);
     for (const p of this.panels) {
+      // One that is docked elsewhere is not the side's to show or hide.
+      if (p.el.parentElement !== this.root) continue;
       const at = shown.get(p.id);
       p.el.hidden = at === undefined;
       if (at === undefined) continue;
@@ -235,7 +236,8 @@ export class Side {
       title.textContent = text;
       title.title = tooltip;
       head.append(icon(p.icon), title, ...this.countMark(p));
-      this.startDrag(head, id);
+      this.drag.attach(head, this.draggable(id));
+      head.addEventListener("pointerdown", () => (this.held = true));
       head.ondblclick = (e) => {
         if (!(e.target as HTMLElement).closest("button, .split-handle")) this.set(setCollapsed(this.layout, id, !group.collapsed));
       };
@@ -309,7 +311,7 @@ export class Side {
       tab.append(icon(p.icon), label, ...this.countMark(p));
       const pick = () => this.set(setCollapsed(activate(this.layout, id), id, false));
       tab.onclick = () => {
-        if (!this.swallowClick) pick();
+        if (!this.drag.swallowClick) pick();
       };
       tab.onkeydown = (e) => {
         const to = tabTarget(e.key, i, group.tabs.map(() => true));
@@ -318,7 +320,8 @@ export class Side {
         this.set(activate(this.layout, group.tabs[to]));
         this.root.querySelector<HTMLElement>(`[data-act="tab-${group.tabs[to]}"]`)?.focus();
       };
-      this.startDrag(tab, id);
+      this.drag.attach(tab, this.draggable(id));
+      tab.addEventListener("pointerdown", () => (this.held = true));
       list.append(tab);
     });
     return list;
@@ -357,85 +360,36 @@ export class Side {
     return handle;
   }
 
-  /// Lets `handle` drag panel `id` to another place on the side. Pointer events rather than HTML5 drag and drop, which
-  /// Tauri's native file-drop handler intercepts.
-  private startDrag(handle: HTMLElement, id: PanelId) {
-    handle.addEventListener("mousedown", (e) => {
-      // Keeps the keyboard in a reply box while its panel is dragged.
-      if (!(e.target as HTMLElement).closest(".actions")) e.preventDefault();
-    });
-    handle.onpointerdown = (e) => {
-      this.held = true;
-      if (e.button !== 0 || (e.target as HTMLElement).closest(".actions")) return;
-      this.drag = { id, name: this.panel(id).name, x: e.clientX, y: e.clientY, moved: false, zones: [] };
-    };
-    handle.onpointermove = (e) => {
-      const drag = this.drag;
-      if (!drag || drag.id !== id) return;
-      if (!drag.moved) {
-        if (e.buttons === 0 || Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) return;
-        drag.zones = this.zones(id);
-        if (!drag.zones.length) return;
-        drag.moved = true;
-        handle.setPointerCapture(e.pointerId);
-        document.body.classList.add("dragging-panel");
-        this.overlay.hidden = false;
-      }
-      const box = this.root.getBoundingClientRect();
-      const inside = e.clientX >= box.left && e.clientX < box.right;
-      drag.zone = inside ? zoneAt(drag.zones, e.clientY - box.top) : undefined;
-      this.drawZones(drag, e.clientX - box.left, e.clientY - box.top);
-    };
-    handle.onpointerup = () => {
-      if (this.drag?.moved) this.endDrag(true);
-    };
-    handle.onpointercancel = () => {
-      if (this.drag?.moved) this.endDrag(false);
+  private draggable(id: PanelId) {
+    const p = this.panel(id);
+    return {
+      name: () => p.title().text,
+      targets: () => [...(p.targets?.() ?? []), ...this.targets(id)],
+      done: () => {
+        this.held = false;
+        this.render();
+      },
     };
   }
 
-  private zones(id: PanelId): Zone[] {
-    const top = this.root.getBoundingClientRect().top;
+  /// Where panel `id` can land on the side, which it need not be on yet.
+  targets(id: PanelId): DropTarget[] {
+    if (!this.open) return [];
+    const box = this.root.getBoundingClientRect();
     const others = visibleGroups(this.layout, this.available).flatMap((g, i) => {
       const rest = g.tabs.filter((t) => t !== id);
       if (!rest.length) return [];
       const r = this.heads[i].getBoundingClientRect();
-      return [{ id: rest[0], name: this.names(rest), top: r.top - top, bottom: r.bottom - top }];
+      return [{ id: rest[0], name: this.names(rest), top: r.top - box.top, bottom: r.bottom - box.top }];
     });
-    return dropZones(others, this.root.clientHeight);
-  }
-
-  private drawZones(drag: { name: string; zones: Zone[]; zone?: Zone }, x: number, y: number) {
-    if (this.overlay.childElementCount !== drag.zones.length + 1) {
-      // Later zones lie under earlier ones.
-      this.overlay.replaceChildren(
-        ...[...drag.zones].reverse().map((z) => {
-          const el = div("drop-zone", z.label);
-          el.style.top = `${z.top}px`;
-          el.style.height = `${z.bottom - z.top}px`;
-          return el;
-        }),
-        div("drag-ghost", drag.name),
-      );
-    }
-    const at = drag.zone ? drag.zones.length - 1 - drag.zones.indexOf(drag.zone) : -1;
-    for (const [i, el] of [...this.overlay.children].entries()) el.classList.toggle("over", i === at);
-    const ghost = this.overlay.lastElementChild as HTMLElement;
-    ghost.style.transform = `translate(${x + 10}px, ${y + 10}px)`;
-  }
-
-  private endDrag(dropped: boolean) {
-    const drag = this.drag;
-    this.drag = null;
-    this.held = false;
-    document.body.classList.remove("dragging-panel");
-    this.overlay.hidden = true;
-    this.overlay.replaceChildren();
-    // The release still brings a click to the tab that was dragged.
-    this.swallowClick = true;
-    setTimeout(() => (this.swallowClick = false));
-    if (dropped && drag?.zone) this.set(placePanel(this.layout, drag.id, drag.zone.place));
-    else this.render();
+    return dropZones(others, box.height).map((z) => ({
+      label: z.label,
+      rect: { left: box.left + 6, top: box.top + z.top, width: box.width - 12, height: z.bottom - z.top },
+      drop: () => {
+        this.panel(id).arrive?.();
+        this.set(placePanel(this.layout, id, z.place));
+      },
+    }));
   }
 
   private parkFocus(shown: Map<PanelId, number>) {

@@ -16,7 +16,6 @@ import {
   splitGroup,
   TAB_EDGE,
   visibleGroups,
-  zoneAt,
 } from "../src/panels.ts";
 
 const all = () => true;
@@ -110,7 +109,7 @@ test("coming from the single panel, the side is open if that was", () => {
 
 test("with one other panel, a drag lands above, below, or on the top edge as tabs", () => {
   const zones = dropZones([{ id: "prs", name: "PRs", top: 400, bottom: 440 }], 844);
-  const at = (y: number) => zoneAt(zones, y)?.place;
+  const at = (y: number) => zones.find((z) => y >= z.top && y < z.bottom)?.place;
   assert.deepEqual(at(0), { tabs: "prs" });
   assert.deepEqual(at(TAB_EDGE), { before: "prs" });
   assert.deepEqual(at(420), { before: "prs" });
@@ -125,7 +124,7 @@ test("with two others, a drag also lands between them or on a header", () => {
     { id: "tasks", name: "Tasks", top: 300, bottom: 340 },
   ] as const;
   const zones = dropZones([...others], 944);
-  const at = (y: number) => zoneAt(zones, y)?.place;
+  const at = (y: number) => zones.find((z) => y >= z.top && y < z.bottom)?.place;
   assert.deepEqual(at(10), { tabs: "file" });
   assert.deepEqual(at(100), { before: "file" });
   assert.deepEqual(at(320), { tabs: "tasks" });
