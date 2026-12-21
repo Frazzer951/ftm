@@ -1,5 +1,6 @@
 import DOMPurify from "dompurify";
 import { marked } from "marked";
+import { iconButton } from "./icons.ts";
 import { type ArtifactKind, artifactKind, HTML_CSP, markdownCsp, mimeType, resolvePath, withCsp } from "./artifacts.ts";
 
 type Id = string;
@@ -168,9 +169,9 @@ export class Viewer {
       const path = this.current()?.path;
       if (path) this.host.openInEditor(path);
     };
-    const collapse = el("button", { type: "button", textContent: "›", title: `Collapse (${shortcut})`, className: "collapse" });
+    const collapse = iconButton("chevron-right", `Collapse (${shortcut})`, "collapse");
     collapse.onclick = () => this.setCollapsed(true);
-    const close = el("button", { type: "button", textContent: "×", title: "Close" });
+    const close = iconButton("close", "Close");
     close.onclick = () => this.close();
     this.stripLabel = el("span", { className: "label" });
     this.stripBadge = el("span", { className: "strip-badge" });

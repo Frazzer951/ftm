@@ -8,8 +8,9 @@
   <body>
     <aside id="sidebar">
       <header>
-        <span class="brand"><svg viewBox="16 22 68 56" aria-hidden="true"><path d="M18.4 22H84L81.6 34H16Z" /><path d="M18.4 44H74L71.6 56H16Z" opacity="0.7" /><path d="M18.4 66H64L61.6 78H16Z" opacity="0.45" /></svg>FTM</span>
-        <span class="actions"><button id="open-settings" title="Settings">⚙</button><button id="add" title="New workspace">+</button></span>
+        <span class="brand"><svg viewBox="16 22 68 56" aria-hidden="true"><path d="M18.4 22H84L81.6 34H16Z" /><path d="M18.4 44H74L71.6 56H16Z" opacity="0.7" /><path d="M18.4 66H64L61.6 78H16Z" opacity="0.45" /></svg><span>FTM</span></span>
+        <span id="filters" role="group" aria-label="Filter workspaces by status"></span>
+        <span class="actions"><button id="open-settings" class="icon-button" data-icon="settings" title="Settings" aria-label="Settings"></button><button id="add" class="icon-button" data-icon="plus" title="New workspace" aria-label="New workspace"></button></span>
       </header>
       <div id="sections"></div>
       <div id="sidebar-resize" title="Drag to resize, double-click to reset"></div>
@@ -89,9 +90,9 @@
           <div class="field">
             <span>Size</span>
             <div class="stepper">
-              <button type="button" data-step="-0.5">−</button>
+              <button type="button" data-step="-0.5" data-icon="minus" aria-label="Smaller"></button>
               <input name="font_size" type="number" min="8" max="32" step="0.5" />
-              <button type="button" data-step="0.5">+</button>
+              <button type="button" data-step="0.5" data-icon="plus" aria-label="Larger"></button>
             </div>
           </div>
           <div class="field">
@@ -129,12 +130,12 @@
             <div class="sound-row">
               <label for="sound-needs_input">Needs input</label>
               <select id="sound-needs_input"></select>
-              <button type="button" data-preview="needs_input" title="Play">▶</button>
+              <button type="button" data-preview="needs_input" data-icon="play" title="Play" aria-label="Play"></button>
             </div>
             <div class="sound-row">
               <label for="sound-completed">Agent finished</label>
               <select id="sound-completed"></select>
-              <button type="button" data-preview="completed" title="Play">▶</button>
+              <button type="button" data-preview="completed" data-icon="play" title="Play" aria-label="Play"></button>
             </div>
             <label><input type="checkbox" id="sound-wait-subagents" /> Agent finished waits for background subagents</label>
             <div class="sound-row">

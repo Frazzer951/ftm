@@ -93,3 +93,8 @@ export class Tabs {
     return true;
   }
 }
+
+/// A pane title as a tab name: without the leading status glyph programs animate, or null when nothing is left.
+export function tabName(title: string | undefined): string | null {
+  return title?.replace(/^[^\p{L}\p{N}~/.]+/u, "").trim() || null;
+}
