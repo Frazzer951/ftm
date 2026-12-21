@@ -120,7 +120,7 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
   return node;
 };
 
-/// Every tracked PR, in the viewer panel's PRs tab, grouped by the agent that owns it.
+/// Every tracked PR, in the PRs panel, grouped by the agent that owns it.
 export class PrList<W extends { id: string }> {
   private prs: Pr[] = [];
   private errors = new Map<string, string>();
@@ -166,9 +166,9 @@ export class PrList<W extends { id: string }> {
     if (key === this.drawn) return;
     this.drawn = key;
     if (!groups.length) {
-      this.root.replaceChildren(
-        el("p", "message", "No tracked PRs. Agents' gh pr create is tracked on its own; ftm pr track <url> adds one by hand."),
-      );
+      const empty = el("div", "side-empty");
+      empty.append(el("p", "", "No tracked PRs"), "PRs your agents open show up here; ftm pr track <url> adds one by hand.");
+      this.root.replaceChildren(empty);
       return;
     }
     this.root.replaceChildren(...this.actions(), ...groups.map((g) => this.group(g)));

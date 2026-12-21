@@ -11,6 +11,9 @@ const PATHS = {
   "chevron-down": '<path d="M4 6l4 4 4-4"/>',
   "chevron-right": '<path d="M6 4l4 4-4 4"/>',
   "hide-right": '<path d="M4 4l4 4-4 4M9 4l4 4-4 4"/>',
+  more: '<path d="M3.5 8v.1M8 8v.1M12.5 8v.1"/>',
+  combine: '<path d="M2.5 6h11v7h-11zM2.5 6V3h5v3"/>',
+  stack: '<path d="M2.5 2.5h11v4h-11zM2.5 9.5h11v4h-11z"/>',
   folder: '<path d="M2 12.5v-9h4l1.5 2H14v7z"/>',
   file: '<path d="M4 2h5.5L12.5 5v9H4zM9.5 2v3h3"/>',
   external: '<path d="M9 2.5h4.5V7M13.5 2.5l-6 6M12 9.5v3.5H3V4h3.5"/>',
@@ -43,6 +46,7 @@ const WIDTHS: Partial<Record<IconName, number>> = {
   done: 1.7,
   failed: 1.8,
   starting: 2.6,
+  more: 2,
 };
 
 export function iconSvg(name: IconName, size = 14): string {

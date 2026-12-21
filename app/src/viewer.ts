@@ -1,6 +1,5 @@
 import DOMPurify from "dompurify";
 import { marked } from "marked";
-import { iconButton } from "./icons.ts";
 import { type ArtifactKind, artifactKind, HTML_CSP, markdownCsp, mimeType, resolvePath, withCsp } from "./artifacts.ts";
 
 type Id = string;
@@ -14,49 +13,24 @@ export interface Stat {
 export interface ViewerHost {
   read(path: string): Promise<Uint8Array>;
   stat(path: string): Promise<Stat>;
-  openInEditor(path: string): void;
   /// A link clicked in a rendered document: an http(s) URL, or a local path to route like a Cmd+click.
   openLink(url: string): void;
   openPath(path: string): void;
+  /// The shown workspace has a file to look at. `quiet` when nobody asked for it just now (`ftm show`).
+  reveal(quiet: boolean): void;
+  /// The file, or whether it is still to be looked at, changed.
+  changed(): void;
 }
 
-/// The panel's Tasks tab: every agent's open tasks, the same whichever workspace is shown.
-export interface ViewerTasks {
-  el: HTMLElement;
-  counts(): { open: number; decisions: number };
-  /// Off in Settings: no Tasks tab, and a workspace without a file has no panel.
-  enabled(): boolean;
-}
-
-/// The panel's PRs tab: every tracked PR, the same whichever workspace is shown.
-export interface ViewerPrs {
-  el: HTMLElement;
-  counts(): { open: number; attention: number };
-  enabled(): boolean;
-}
-
-type PanelTab = "file" | "tasks" | "prs";
-type ListTab = Exclude<PanelTab, "file">;
-
-/// What a workspace's panel shows, kept across restarts.
+/// What a workspace's viewer shows, kept across restarts.
 interface Entry {
   path: string | null;
-  collapsed: boolean;
-  /// Opened while the workspace was not on screen, or while the panel was collapsed.
+  /// Shown by `ftm show` and not on screen since.
   unread: boolean;
   recent: string[];
-  /// Which tab shows while the workspace has a file; without one the panel shows Tasks or PRs (`LIST_TAB_KEY`).
-  tab?: PanelTab;
 }
 
 const STATE_KEY = "ftm.viewer";
-const WIDTH_KEY = "ftm.viewerWidth";
-/// Whether the panel is collapsed in workspaces without a file, where it only shows Tasks. One flag for all of them,
-/// since the tasks are the same everywhere.
-const TASKS_COLLAPSED_KEY = "ftm.tasksCollapsed";
-/// Tasks or PRs: which list a workspace without a file shows, one choice for all of them.
-const LIST_TAB_KEY = "ftm.listTab";
-const WIDTH_DEFAULT = 480;
 const RECENT_MAX = 10;
 /// Images inlined into a markdown document, each and in all.
 const INLINE_IMAGE_MAX = 20 << 20;
@@ -103,13 +77,14 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string,
   return e;
 }
 
-/// The side panel that shows a workspace's artifact (markdown, HTML, images and video) and, in a second tab, every
-/// agent's open tasks. One panel, its contents swapped as the selected workspace changes; each workspace remembers its
-/// file, its tab, whether the panel is collapsed, and its recent files. A workspace without a file shows the panel
-/// only while there are open tasks, collapsed or not by one shared flag.
+/// Shows a workspace's artifact (markdown, HTML, images and video) in the right side's file panel. One element, its
+/// contents swapped as the selected workspace changes; each workspace remembers its file and its recent ones.
 export class Viewer {
+  readonly body: HTMLElement = el("div", { className: "body" });
   private entries = new Map<Id, Entry>();
   private shown: Id | null = null;
+  /// Whether the panel's contents are on screen.
+  private visible = false;
   /// What the body currently renders, so a re-render of the same file and version is skipped.
   private rendered: { ws: Id; path: string; version: string } | null = null;
   private blobUrl: string | null = null;
@@ -119,142 +94,75 @@ export class Viewer {
   /// Bumped per load, so a slower earlier load never replaces a later one.
   private seq = 0;
   private busy = false;
-  private readonly root: HTMLElement;
-  private readonly body: HTMLElement;
-  private readonly title: HTMLElement;
-  private readonly recent: HTMLSelectElement;
-  private readonly strip: HTMLButtonElement;
-  private readonly stripLabel: HTMLElement;
-  private readonly stripBadge: HTMLElement;
-  private readonly fileTab: HTMLButtonElement;
-  private readonly tasksTab: HTMLButtonElement;
-  private readonly tasksBadge: HTMLElement;
-  private readonly prsTab: HTMLButtonElement;
-  private readonly prsBadge: HTMLElement;
-  private listTab: ListTab;
-  private readonly fileControls: HTMLElement;
-  private tasksCollapsed: boolean;
 
   constructor(
-    root: HTMLElement,
     private readonly host: ViewerHost,
     private readonly home: () => string,
-    shortcut: string,
-    private readonly tasks: ViewerTasks,
-    private readonly prs: ViewerPrs,
   ) {
-    this.root = root;
     this.loadState();
-    this.tasksCollapsed = (() => {
-      try {
-        return localStorage.getItem(TASKS_COLLAPSED_KEY) !== "false";
-      } catch {
-        return true;
-      }
-    })();
-    this.listTab = (() => {
-      try {
-        return localStorage.getItem(LIST_TAB_KEY) === "prs" ? "prs" : "tasks";
-      } catch {
-        return "tasks";
-      }
-    })();
-    this.title = el("span", { className: "title" });
-    this.recent = el("select", { className: "recent", title: "Recent files" });
-    this.recent.onchange = () => {
-      if (this.shown && this.recent.value) this.open(this.shown, this.recent.value);
-    };
-    const editor = el("button", { type: "button", textContent: "VS Code", title: "Open in VS Code" });
-    editor.onclick = () => {
-      const path = this.current()?.path;
-      if (path) this.host.openInEditor(path);
-    };
-    const collapse = iconButton("chevron-right", `Collapse (${shortcut})`, "collapse");
-    collapse.onclick = () => this.setCollapsed(true);
-    const close = iconButton("close", "Close");
-    close.onclick = () => this.close();
-    this.stripLabel = el("span", { className: "label" });
-    this.stripBadge = el("span", { className: "strip-badge" });
-    this.strip = el("button", { type: "button", className: "strip", title: `Expand (${shortcut})` }, this.stripBadge, this.stripLabel);
-    this.strip.onclick = () => this.setCollapsed(false);
-    this.stripBadge.onclick = (e) => {
-      e.stopPropagation();
-      this.setTab("tasks");
-      this.setCollapsed(false);
-    };
-    this.body = el("div", { className: "body" });
-    this.fileTab = el("button", { type: "button", className: "tab file-tab" }, this.title);
-    this.fileTab.onclick = () => this.setTab("file");
-    this.tasksBadge = el("span", { className: "tab-badge" });
-    this.tasksTab = el("button", { type: "button", className: "tab", title: "Every agent's open tasks" }, "Tasks", this.tasksBadge);
-    this.tasksTab.onclick = () => this.setTab("tasks");
-    this.prsBadge = el("span", { className: "tab-badge" });
-    this.prsTab = el("button", { type: "button", className: "tab", title: "Every tracked PR" }, "PRs", this.prsBadge);
-    this.prsTab.onclick = () => this.setTab("prs");
-    this.fileControls = el("span", { className: "file-controls" }, this.recent, editor, close);
-    tasks.el.classList.add("tasks-body");
-    prs.el.classList.add("prs-body");
-    const resize = el("div", { className: "resize", title: "Drag to resize, double-click to reset" });
-    this.setupResize(resize);
-    root.replaceChildren(
-      resize,
-      this.strip,
-      el("header", {}, collapse, el("span", { className: "tabs" }, this.fileTab, this.tasksTab, this.prsTab), this.fileControls),
-      this.body,
-      tasks.el,
-      prs.el,
-    );
     document.addEventListener("visibilitychange", () => this.schedule());
     window.addEventListener("message", (e) => this.onFrameMessage(e));
   }
 
-  /// Shows `path` in the workspace's panel. `focus` is false for files pushed from elsewhere (`ftm show`): the panel
-  /// opens for when the workspace is next looked at, without taking over the screen now.
+  /// Shows `path` in the workspace's viewer. `focus` is false for files pushed from elsewhere (`ftm show`): the file is
+  /// there when the workspace is next looked at, without covering what is on screen now.
   open(ws: Id, path: string, opts: { focus?: boolean } = {}) {
+    const quiet = opts.focus === false;
     const entry = this.entry(ws);
     entry.path = path;
-    entry.collapsed = false;
-    entry.tab = "file";
     entry.recent = [path, ...entry.recent.filter((p) => p !== path)].slice(0, RECENT_MAX);
-    entry.unread = opts.focus === false && ws !== this.shown;
+    entry.unread = quiet;
     this.save();
-    if (ws === this.shown) this.render();
+    if (ws !== this.shown) return;
+    this.host.changed();
+    this.host.reveal(quiet);
   }
 
   /// Called whenever the selected workspace may have changed.
   show(ws: Id | null) {
-    if (ws !== this.shown) {
-      this.shown = ws;
-      const entry = ws ? this.entries.get(ws) : undefined;
-      if (entry?.unread) {
-        entry.unread = false;
-        this.save();
-      }
-    }
-    this.render();
+    if (ws === this.shown) return;
+    this.shown = ws;
+    if (this.current()?.unread) this.host.reveal(true);
   }
 
-  toggle() {
-    if (!this.root.hidden) this.setCollapsed(!this.collapsed());
+  /// The shown workspace's file.
+  path(): string | null {
+    return this.current()?.path ?? null;
   }
 
-  /// The open tasks changed.
-  tasksChanged() {
-    this.render();
+  /// Files the shown workspace had open, latest first.
+  recent(): string[] {
+    return this.current()?.recent ?? [];
   }
 
-  /// Shows the Tasks or PRs tab, expanded, in `ws`: picking an agent from a list keeps the list on screen.
-  showTasks(ws: Id, tab: ListTab = "tasks") {
-    const entry = this.entries.get(ws);
-    if (entry?.path) {
-      entry.tab = tab;
-      entry.collapsed = false;
+  close() {
+    const entry = this.current();
+    if (!entry) return;
+    entry.path = null;
+    entry.unread = false;
+    this.save();
+    this.host.changed();
+  }
+
+  /// Renders the shown workspace's file, or lets go of it, now that its panel is or is not on screen.
+  update(visible: boolean) {
+    this.visible = visible;
+    const entry = this.current();
+    const path = entry?.path ?? null;
+    if (visible && entry?.unread) {
+      entry.unread = false;
       this.save();
-    } else {
-      this.setListTab(tab);
-      this.setTasksCollapsed(false);
+      this.host.changed();
     }
-    if (ws === this.shown) this.render();
+    if (!path || !this.shown) {
+      this.clear();
+    } else if (!visible) {
+      // Out of sight a document stays, but not a video, which would keep the media keys and keep playing.
+      if (artifactKind(path) === "video") this.clear();
+    } else if (this.rendered?.ws !== this.shown || this.rendered.path !== path) {
+      this.renderFile(this.shown, path, true).catch(console.error);
+    }
+    this.schedule();
   }
 
   /// Forgets workspaces that are gone.
@@ -281,141 +189,15 @@ export class Viewer {
   private entry(ws: Id): Entry {
     let entry = this.entries.get(ws);
     if (!entry) {
-      entry = { path: null, collapsed: false, unread: false, recent: [] };
+      entry = { path: null, unread: false, recent: [] };
       this.entries.set(ws, entry);
     }
     return entry;
   }
 
-  private collapsed(): boolean {
-    const entry = this.current();
-    return entry?.path ? entry.collapsed : this.tasksCollapsed;
-  }
-
-  private lists(): ListTab[] {
-    return (["tasks", "prs"] as const).filter((t) => (t === "tasks" ? this.tasks : this.prs).enabled());
-  }
-
-  private listOpen(tab: ListTab): number {
-    return (tab === "tasks" ? this.tasks : this.prs).counts().open;
-  }
-
-  /// With a file, the workspace's tab; without, the chosen list while it has something, else one that does.
-  private tab(): PanelTab {
-    const entry = this.current();
-    const lists = this.lists();
-    if (entry?.path) {
-      const tab = entry.tab ?? "file";
-      return tab !== "file" && !lists.includes(tab) ? "file" : tab;
-    }
-    if (lists.includes(this.listTab) && this.listOpen(this.listTab) > 0) return this.listTab;
-    return lists.find((t) => this.listOpen(t) > 0) ?? lists[0] ?? "tasks";
-  }
-
-  private setListTab(tab: ListTab) {
-    this.listTab = tab;
-    try {
-      localStorage.setItem(LIST_TAB_KEY, tab);
-    } catch {
-      // Only the choice is lost.
-    }
-  }
-
-  private setCollapsed(collapsed: boolean) {
-    const entry = this.current();
-    if (entry?.path) {
-      entry.collapsed = collapsed;
-      this.save();
-    } else {
-      this.setTasksCollapsed(collapsed);
-    }
-    this.render();
-  }
-
-  private setTasksCollapsed(collapsed: boolean) {
-    this.tasksCollapsed = collapsed;
-    try {
-      localStorage.setItem(TASKS_COLLAPSED_KEY, String(collapsed));
-    } catch {
-      // Only the collapsed state is lost.
-    }
-  }
-
-  private setTab(tab: PanelTab) {
-    const entry = this.current();
-    if (entry?.path) {
-      entry.tab = tab;
-      this.save();
-    } else if (tab !== "file") {
-      this.setListTab(tab);
-    }
-    this.render();
-  }
-
-  private close() {
-    const entry = this.current();
-    if (!entry) return;
-    entry.path = null;
-    this.save();
-    this.render();
-  }
-
-  private render() {
-    const entry = this.current();
-    const path = entry?.path ?? null;
-    const { open, decisions } = this.tasks.counts();
-    const prs = this.prs.enabled() ? this.prs.counts() : { open: 0, attention: 0 };
-    const collapsed = this.collapsed();
-    const tab = this.tab();
-    this.root.hidden = !this.shown || (!path && open === 0 && prs.open === 0);
-    this.root.classList.toggle("collapsed", collapsed);
-    this.root.classList.toggle("show-tasks", tab === "tasks");
-    this.root.classList.toggle("show-prs", tab === "prs");
-    this.root.classList.toggle("has-file", !!path);
-    const count = open ? `${open}` : "";
-    const summary = `${open} open task${open === 1 ? "" : "s"}, ${decisions} waiting on a decision`;
-    for (const badge of [this.stripBadge, this.tasksBadge]) {
-      badge.textContent = count;
-      badge.hidden = !open;
-      badge.classList.toggle("urgent", decisions > 0);
-      badge.title = summary;
-    }
-    this.prsBadge.textContent = prs.open ? `${prs.open}` : "";
-    this.prsBadge.hidden = !prs.open;
-    this.prsBadge.classList.toggle("urgent", prs.attention > 0);
-    this.prsBadge.title = `${prs.open} open PR${prs.open === 1 ? "" : "s"}, ${prs.attention} with failing checks or changes requested`;
-    this.fileTab.classList.toggle("active", tab === "file");
-    this.tasksTab.classList.toggle("active", tab === "tasks");
-    this.prsTab.classList.toggle("active", tab === "prs");
-    this.fileTab.hidden = !path;
-    this.tasksTab.hidden = !this.tasks.enabled();
-    this.prsTab.hidden = !this.prs.enabled();
-    this.fileControls.hidden = tab !== "file";
-    this.stripLabel.textContent = path ? basename(path) : tab === "prs" ? "PRs" : "Tasks";
-    if (!path || !entry || !this.shown) {
-      this.clear();
-      this.schedule();
-      return;
-    }
-    this.title.textContent = basename(path);
-    this.fileTab.title = path;
-    this.recent.hidden = entry.recent.length < 2;
-    this.recent.replaceChildren(
-      ...entry.recent.map((p) => el("option", { value: p, textContent: basename(p), title: p, selected: p === path })),
-    );
-    if (collapsed || tab !== "file") {
-      // Collapsing keeps a document but not a video, which would keep the media keys and keep playing.
-      if (artifactKind(path) === "video") this.clear();
-    } else if (this.rendered?.ws !== this.shown || this.rendered.path !== path) {
-      this.renderFile(this.shown, path, true).catch(console.error);
-    }
-    this.schedule();
-  }
-
-  /// Polls the shown file while the panel is open and the window visible, for live reload.
+  /// Polls the shown file while it and the window are visible, for live reload.
   private schedule() {
-    const entry = this.current();
-    const want = !!entry?.path && !entry.collapsed && this.tab() === "file" && document.visibilityState === "visible";
+    const want = this.visible && !!this.path() && document.visibilityState === "visible";
     if (want && this.poll === undefined) {
       this.poll = window.setInterval(() => this.check().catch(console.error), POLL_MS);
     } else if (!want && this.poll !== undefined) {
@@ -473,7 +255,8 @@ export class Viewer {
         if (token !== this.seq) return;
         ({ node, url } = await this.build(kind, path, bytes, docScroll));
       }
-      if (token !== this.seq || this.shown !== ws || this.current()?.path !== path) {
+      const unwanted = kind === "video" && !this.visible;
+      if (token !== this.seq || this.shown !== ws || this.current()?.path !== path || unwanted) {
         if (url) URL.revokeObjectURL(url);
         return;
       }
@@ -587,52 +370,6 @@ export class Viewer {
     }
   }
 
-  private setupResize(handle: HTMLElement) {
-    const set = (w: number) => document.documentElement.style.setProperty("--viewer-width", `${w}px`);
-    const clamp = (w: number) => Math.round(Math.min(Math.max(w, 240), window.innerWidth * 0.7));
-    try {
-      const saved = Number(localStorage.getItem(WIDTH_KEY));
-      if (saved) set(clamp(saved));
-    } catch {
-      // Keep the default.
-    }
-    const store = (w: number) => {
-      try {
-        if (w === WIDTH_DEFAULT) localStorage.removeItem(WIDTH_KEY);
-        else localStorage.setItem(WIDTH_KEY, String(w));
-      } catch {
-        // Only the width is lost.
-      }
-    };
-    let drag: { x: number; width: number; last: number } | null = null;
-    handle.onpointerdown = (e) => {
-      if (e.button !== 0) return;
-      const width = this.root.getBoundingClientRect().width;
-      drag = { x: e.clientX, width, last: width };
-      handle.setPointerCapture(e.pointerId);
-      // The frame under the pointer would otherwise take the moves.
-      document.body.classList.add("resizing-viewer");
-      e.preventDefault();
-    };
-    handle.onpointermove = (e) => {
-      if (!drag) return;
-      drag.last = clamp(drag.width - (e.clientX - drag.x));
-      set(drag.last);
-    };
-    const end = () => {
-      if (!drag) return;
-      store(drag.last);
-      drag = null;
-      document.body.classList.remove("resizing-viewer");
-    };
-    handle.onpointerup = end;
-    handle.onpointercancel = end;
-    handle.ondblclick = () => {
-      set(WIDTH_DEFAULT);
-      store(WIDTH_DEFAULT);
-    };
-  }
-
   private loadState() {
     try {
       const saved = JSON.parse(localStorage.getItem(STATE_KEY) ?? "{}");
@@ -640,14 +377,12 @@ export class Viewer {
         if (typeof e?.path !== "string" && e?.path !== null) continue;
         this.entries.set(id, {
           path: e.path ?? null,
-          collapsed: !!e.collapsed,
           unread: !!e.unread,
           recent: Array.isArray(e.recent) ? e.recent.filter((p): p is string => typeof p === "string").slice(0, RECENT_MAX) : [],
-          tab: e.tab === "tasks" || e.tab === "prs" ? e.tab : undefined,
         });
       }
     } catch {
-      // A corrupt entry only loses the panels.
+      // A corrupt entry only loses the files.
     }
   }
 

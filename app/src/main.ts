@@ -41,6 +41,7 @@ import {
 import { Inbox } from "./inbox.ts";
 import { PerfMeter } from "./perf.ts";
 import { replyFilter } from "./replies.ts";
+import { type MenuItem, Side } from "./side.ts";
 import { clampSidebarWidth, SIDEBAR_DEFAULT } from "./sidebar.ts";
 import { elapsed, parseSince } from "./since.ts";
 import { loadSounds, play, type SoundEntry, type SoundSettings } from "./sounds.ts";
@@ -153,7 +154,7 @@ function activateLink(pane: Id, e: MouseEvent, text: string) {
   invoke("open_url", { url }).catch(console.error);
 }
 
-/// Rendered kinds (markdown, HTML, images, video) open in the workspace's viewer panel, anything else in VS Code.
+/// Rendered kinds (markdown, HTML, images, video) open in the workspace's viewer, anything else in VS Code.
 function openPath(ws: Id | undefined, path: string, line?: number) {
   if (ws && artifactKind(path)) {
     viewer.open(ws, path);
@@ -505,7 +506,7 @@ let workspaceSettings: WorkspaceSettings = { folder_color: "" };
 /// `[notifications] enabled` and `[tasks] enabled`; both on unless config.toml says otherwise.
 let notificationsEnabled = true;
 let tasksEnabled = true;
-/// `[prs] enabled`, which only config.toml sets; off hides the PRs tab and badges.
+/// `[prs] enabled`, which only config.toml sets; off hides the PRs panel and badges.
 let prsEnabled = true;
 
 const playSound = (name: string, volume = soundSettings.volume) => {
@@ -900,7 +901,7 @@ function setupSettingsDialog() {
       notificationsEnabled = notificationsNext;
       if (tasksNext !== tasksEnabled) {
         tasksEnabled = tasksNext;
-        viewer.tasksChanged();
+        side.render();
         renderSidebar();
       }
       const recheck = updates.check !== updateSettings.check || updates.channel !== updateSettings.channel;
@@ -1015,8 +1016,9 @@ function markSelectedSeen() {
 function render() {
   saveUi();
   markSelectedSeen();
-  // Before the sidebar: looking at a workspace clears its viewer badge.
+  // Before the sidebar: looking at a file clears its workspace's badge.
   viewer.show(selected);
+  side.render();
   renderSidebar();
   renderTabs();
   renderPanes();
@@ -1460,14 +1462,13 @@ const inbox = new Inbox<Workspace>(document.createElement("div"), {
   dot: statusDot,
   select: (id) => {
     if (!workspaces.some((w) => w.id === id)) return;
-    viewer.showTasks(id);
     selected = id;
     render();
   },
   request,
   openUrl: (url) => invoke("open_url", { url }).catch(console.error),
   changed: () => {
-    viewer.tasksChanged();
+    side.render();
     renderSidebar();
   },
 });
@@ -1480,14 +1481,13 @@ const prList = new PrList<Workspace>(document.createElement("div"), {
   dot: statusDot,
   select: (id) => {
     if (!workspaces.some((w) => w.id === id)) return;
-    viewer.showTasks(id, "prs");
     selected = id;
     render();
   },
   request,
   openUrl: (url) => invoke("open_url", { url }).catch(console.error),
   changed: () => {
-    viewer.tasksChanged();
+    side.render();
     renderSidebar();
   },
 });
@@ -1823,30 +1823,86 @@ async function spawnAt(kind: "agent" | "terminal", path: string) {
 
 let home = "";
 const viewer = new Viewer(
-  $("viewer"),
   {
     read: async (path) => new Uint8Array(await invoke<ArrayBuffer>("read_artifact", { path })),
     stat: (path) => invoke<Stat>("artifact_stat", { path }),
-    openInEditor: (path) => openPath(undefined, path),
     openLink: (url) => {
       const file = fileUrlPath(url);
       if (file) openPath(selected ?? undefined, file);
       else if (openableUrl(url)) invoke("open_url", { url: openableUrl(url) }).catch(console.error);
     },
     openPath: (path) => openPath(selected ?? undefined, path),
+    reveal: (quiet) => side.reveal("file", quiet),
+    changed: () => {
+      side.render();
+      renderSidebar();
+    },
   },
   () => home,
+);
+
+const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
+
+const side = new Side(
+  $("side"),
+  [
+    {
+      id: "file",
+      name: "File",
+      icon: "file",
+      el: viewer.body,
+      available: () => viewer.path() !== null,
+      title: () => ({ text: basename(viewer.path() ?? ""), tooltip: viewer.path() ?? "" }),
+      count: () => null,
+      unread: () => selected !== null && viewer.unread(selected),
+      close: () => viewer.close(),
+      menu: () => {
+        const path = viewer.path();
+        if (!path) return [];
+        const others = viewer.recent().filter((p) => p !== path);
+        return [
+          ["Open in VS Code", () => openPath(undefined, path)],
+          ...others.map((p): MenuItem => [`Show ${basename(p)}`, () => selected && viewer.open(selected, p)]),
+        ];
+      },
+      shown: (visible) => viewer.update(visible),
+    },
+    {
+      id: "tasks",
+      name: "Tasks",
+      icon: "tasks",
+      el: inbox.root,
+      available: () => tasksEnabled,
+      title: () => ({ text: "Tasks", tooltip: "every agent's open tasks" }),
+      count: () => {
+        const { open, decisions } = inbox.counts();
+        return { n: open, urgent: decisions > 0, tooltip: `${plural(open, "open task")}, ${decisions} waiting on a decision` };
+      },
+      unread: () => false,
+      menu: () => [],
+      shown: (visible) => {
+        if (visible) inbox.fitReplies();
+      },
+    },
+    {
+      id: "prs",
+      name: "PRs",
+      icon: "pr",
+      el: prList.root,
+      available: () => prsEnabled,
+      title: () => ({ text: "Pull requests", tooltip: "every tracked PR" }),
+      count: () => {
+        const { open, attention } = prList.counts();
+        const tooltip = `${plural(open, "open PR")}, ${attention} with failing checks or changes requested`;
+        return { n: open, urgent: attention > 0, tooltip };
+      },
+      unread: () => false,
+      menu: () => [],
+      shown: () => {},
+    },
+  ],
   isMac ? "⌘B" : "Ctrl+Shift+B",
-  {
-    el: inbox.root,
-    counts: () => (tasksEnabled ? inbox.counts() : { open: 0, decisions: 0 }),
-    enabled: () => tasksEnabled,
-  },
-  {
-    el: prList.root,
-    counts: () => (prsEnabled ? prList.counts() : { open: 0, attention: 0 }),
-    enabled: () => prsEnabled,
-  },
+  showMenu,
 );
 homeDir().then((h) => (home = h.replace(/\/$/, ""))).catch(() => {});
 
@@ -1924,9 +1980,6 @@ function startRename(id: Id) {
   input.focus();
   input.select();
 }
-
-/// A menu entry: its label, what it does, and optionally a color swatch before the label or a check mark after it.
-type MenuItem = [string, () => void, { swatch?: string; checked?: boolean }?];
 
 function showMenu(x: number, y: number, items: MenuItem[]) {
   closeMenu();
@@ -2236,7 +2289,7 @@ function shortcut(e: KeyboardEvent) {
           : key === "w"
             ? closePane
             : key === "b"
-              ? () => viewer.toggle()
+              ? () => side.toggle()
               : null;
   if (!action) return;
   e.preventDefault();
@@ -2466,7 +2519,7 @@ invoke<{
     notificationsEnabled = loaded.notifications?.enabled ?? true;
     tasksEnabled = loaded.tasks?.enabled ?? true;
     prsEnabled = loaded.prs?.enabled ?? true;
-    viewer.tasksChanged();
+    side.render();
     renderSidebar();
     applyThemeNamed(wantedTheme(themeSettings)).catch(console.error);
     return applySettings();
