@@ -69,35 +69,46 @@ export function pickerColor(color: string | null | undefined): string {
   return /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : WORKSPACE_PALETTE.blue;
 }
 
-/// The app chrome's CSS variables for a theme: sidebar a little darker than the terminal, muted text blended from the
-/// foreground, accent from blue (palette 4), status dots from green/red/grey/blue, success and merged (PRs) from green and magenta, plus yellow for a finished turn not yet
-/// looked at, each nudged until readable.
+/// The app chrome's CSS variables for a theme. The sidebar is a little darker than the terminal, the selected row a
+/// neutral step toward the foreground, and the accent and status colors come from the palette. Text is moved toward
+/// black or white until it reads at 4.5:1 on the background closest to it (the
+/// selected row, the needs-input row or a dialog); icons until 3:1.
 export function chromeColors(bg: string, fg: string, p: string[]): { vars: Record<string, string>; dark: boolean } {
   const dark = luminance(bg) < 0.4;
+  const ink = dark ? "#ffffff" : "#000000";
   const sidebar = mix(bg, "#000000", dark ? 0.18 : 0.05);
-  const accent = readable(p[4], sidebar, fg, 2);
+  const selected = mix(sidebar, fg, dark ? 0.1 : 0.08);
+  const alert = mix(sidebar, p[1], dark ? 0.12 : 0.08);
+  const surface = mix(bg, fg, dark ? 0.06 : 0.03);
+  const closest = [selected, alert, surface].sort((a, b) => contrast(ink, a) - contrast(ink, b))[0];
+  const text = (color: string) => readable(color, closest, ink, 4.5);
+  const mark = (color: string) => readable(color, closest, ink, 3);
   const vars: Record<string, string> = {
     "--bg": bg,
     "--sidebar": sidebar,
-    "--surface": mix(bg, fg, dark ? 0.06 : 0.03),
-    "--hover": mix(sidebar, fg, 0.07),
-    "--selected": mix(sidebar, accent, dark ? 0.28 : 0.2),
-    "--border": mix(bg, fg, 0.12),
-    "--border-strong": mix(bg, fg, 0.22),
-    "--text": mix(fg, bg, 0.1),
-    "--text-strong": fg,
-    "--muted": readable(mix(fg, bg, 0.42), sidebar, fg, 3),
-    "--accent": accent,
-    "--danger": readable(p[1], bg, fg),
-    "--warning": readable(p[3], bg, fg),
-    "--success": readable(p[2], bg, fg),
-    "--merged": readable(p[5], bg, fg),
-    "--status-starting": readable(p[4], sidebar, fg),
-    "--status-working": readable(p[2], sidebar, fg),
-    "--status-needs-input": readable(p[1], sidebar, fg),
-    "--status-idle": readable(p[8], sidebar, fg, 2),
-    "--status-done": readable(p[8], sidebar, fg, 2),
-    "--status-unseen": readable(p[3], sidebar, fg),
+    "--surface": surface,
+    "--hover": mix(sidebar, fg, 0.05),
+    "--selected": selected,
+    "--button": mix(bg, fg, 0.08),
+    "--button-hover": mix(bg, fg, 0.13),
+    "--alert": alert,
+    "--border": mix(bg, fg, 0.09),
+    "--border-strong": mix(bg, fg, 0.2),
+    "--text": text(mix(fg, bg, 0.1)),
+    "--text-strong": text(fg),
+    "--muted": text(mix(fg, bg, 0.35)),
+    "--accent": mark(p[4]),
+    "--link": text(p[4]),
+    "--danger": text(p[1]),
+    "--warning": text(p[3]),
+    "--success": mark(p[2]),
+    "--merged": mark(p[5]),
+    "--status-starting": mark(p[4]),
+    "--status-working": mark(p[2]),
+    "--status-needs-input": text(p[1]),
+    "--status-idle": mark(p[8]),
+    "--status-done": text(mix(fg, bg, 0.35)),
+    "--status-unseen": mark(p[3]),
   };
   return { vars, dark };
 }

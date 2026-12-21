@@ -80,18 +80,17 @@ test("a terminal entering needs_input plays the needs-input sound", () => {
   assert.deepEqual(sounds.update([waiting], true, always), { sound: "needs_input", waiting: [waiting] });
 });
 
-test("terminals show a dot only once Claude reports, agents always", () => {
-  const dot = (kind: string, status: string, unseen = false) => statusDot({ kind, status, unseen }).className;
-  assert.equal(dot("terminal", "starting"), "dot none");
-  assert.equal(dot("terminal", "done"), "dot none");
-  for (const s of ["working", "needs_input", "idle", "unknown"]) assert.equal(dot("terminal", s), `dot ${s}`);
-  assert.equal(dot("terminal", "idle", true), "dot unseen");
-  assert.equal(dot("terminal", "done", true), "dot unseen");
-  assert.deepEqual(statusDot({ kind: "terminal", status: "starting", unseen: false }), { className: "dot none", title: "" });
-  for (const s of ["starting", "working", "needs_input", "idle", "done"]) assert.equal(dot("agent", s), `dot ${s}`);
-  assert.equal(dot("agent", "idle", true), "dot unseen");
+test("terminals show a status only once Claude reports, agents always", () => {
+  const state = (kind: string, status: string, unseen = false) => statusDot({ kind, status, unseen }).state;
+  assert.equal(state("terminal", "starting"), "terminal");
+  assert.equal(state("terminal", "done"), "terminal");
+  for (const s of ["working", "needs_input", "idle", "unknown"]) assert.equal(state("terminal", s), s);
+  assert.equal(state("terminal", "idle", true), "unseen");
+  assert.equal(state("terminal", "done", true), "unseen");
+  for (const s of ["starting", "working", "needs_input", "idle", "done"]) assert.equal(state("agent", s), s);
+  assert.equal(state("agent", "idle", true), "unseen");
   assert.deepEqual(statusDot({ kind: "agent", status: "needs_input", unseen: false }), {
-    className: "dot needs_input",
+    state: "needs_input",
     title: "needs input",
   });
 });

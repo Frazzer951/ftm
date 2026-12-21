@@ -22,7 +22,9 @@ import {
 } from "./colors.ts";
 import { artifactKind, fileUrlPath, findPaths, resolvePath, splitLine } from "./artifacts.ts";
 import { dropText } from "./drop.ts";
+import { FILTERS, type FilterKey, filterCounts, filterRows } from "./filter.ts";
 import { StatusSounds, statusDot, stillFinished } from "./finish.ts";
+import { icon, iconButton, type IconName, statusMark } from "./icons.ts";
 import { clipboardKey, type OptionAsMeta, optionIsMeta, paneKey } from "./keys.ts";
 import { MultipartImages } from "./iterm.ts";
 import { KeyLayout, type KeyProtocol, kittyKeyboard } from "./kitty.ts";
@@ -40,9 +42,10 @@ import { Inbox } from "./inbox.ts";
 import { PerfMeter } from "./perf.ts";
 import { replyFilter } from "./replies.ts";
 import { clampSidebarWidth, SIDEBAR_DEFAULT } from "./sidebar.ts";
+import { elapsed, parseSince } from "./since.ts";
 import { loadSounds, play, type SoundEntry, type SoundSettings } from "./sounds.ts";
 import "./style.css";
-import { Tabs } from "./tabs.ts";
+import { tabName, Tabs } from "./tabs.ts";
 import { type Pr, PrAlerts, PrList } from "./prs.ts";
 import { type Task, TaskAlerts, taskNotification } from "./tasks.ts";
 import { checkStatus, compareVersions, type UpdateCheck, versionNotice } from "./version.ts";
@@ -71,6 +74,8 @@ interface Workspace {
   cwd: string;
   worktree: { repo: string; branch: string } | null;
   status: string;
+  /// RFC 3339; missing from an ftmd that predates it.
+  status_since?: string | null;
   unseen: boolean;
   background_agents: number;
   tabs: Tab[];
@@ -97,6 +102,9 @@ interface PaneView {
   kitty: KeyProtocol;
   wheel: AppWheel;
   images: MultipartImages;
+  /// What the program last named its terminal. ftmd replays only recent output, so after a restart it can be missing
+  /// until the program sets it again.
+  title: string;
   /// Replays of the daemon's buffer in flight; queries in them (DA, DSR, kitty's `CSI ? u`) were answered long ago,
   /// so nothing xterm sends meanwhile reaches the pane.
   replaying: number;
@@ -333,7 +341,11 @@ function view(pane: Id): PaneView {
   term.textarea?.setAttribute("writingsuggestions", "false");
   term.textarea?.setAttribute("autocomplete", "off");
   term.textarea?.addEventListener("focus", () => setFocus(pane));
-  const v: PaneView = { term, fit, kitty, wheel, images: new MultipartImages(), replaying: 0, el, cols: 0, rows: 0 };
+  const v: PaneView = { term, fit, kitty, wheel, images: new MultipartImages(), title: "", replaying: 0, el, cols: 0, rows: 0 };
+  term.onTitleChange((title) => {
+    v.title = title;
+    nameTabs();
+  });
   setLigatures(v);
   views.set(pane, v);
   return v;
@@ -1055,25 +1067,23 @@ function setSectionSort(key: string, mode: SortMode) {
   renderSidebar();
 }
 
-const SORT_LABELS: Record<SortMode, [string, string]> = {
-  manual: ["⇅", "Manual (drag to rearrange)"],
-  name: ["A–Z", "Name"],
-  color: ["●", "Color"],
+const SORT_LABELS: Record<SortMode, string> = {
+  manual: "Manual (drag to rearrange)",
+  name: "Name",
+  color: "Color",
 };
 
 /// Section header's sort button: hidden until hovered while the section has its default sort.
 function sortButton(key: string, modes: SortMode[]): HTMLButtonElement {
   const mode = sortOf(key);
-  const button = document.createElement("button");
-  button.className = "section-sort" + (mode === defaultSort(key) ? "" : " active");
-  button.textContent = SORT_LABELS[mode][0];
-  button.title = `Sort: ${SORT_LABELS[mode][1]}`;
+  const button = iconButton("sort", `Sort: ${SORT_LABELS[mode]}`, "section-sort", 12);
+  button.classList.toggle("active", mode !== defaultSort(key));
   button.onclick = () => {
     const r = button.getBoundingClientRect();
     showMenu(
       r.left,
       r.bottom,
-      modes.map((m) => [`${SORT_LABELS[m][1]}${m === mode ? " ✓" : ""}`, () => setSectionSort(key, m)]),
+      modes.map((m) => [SORT_LABELS[m], () => setSectionSort(key, m), { checked: m === mode }]),
     );
   };
   return button;
@@ -1158,9 +1168,51 @@ window.addEventListener("blur", release);
 // A release outside the window never arrives; the next move without a button held stands in for it.
 window.addEventListener("pointermove", (e) => e.buttons === 0 && release(), true);
 
-/// Top to bottom: Pinned, Active Terminals, Active Agents, Folders. Children stay under their parent, wherever the
-/// parent is, sorted the way the parent's section is.
+/// The header's state filter; not saved, so a restart shows everything.
+let stateFilter: FilterKey | null = null;
+/// The row clicked while filtered, until another workspace is selected or the filter changes.
+let keptRow: Id | null = null;
+const filterButtons = new Map<FilterKey, { button: HTMLButtonElement; count: HTMLElement }>();
+
+function setFilter(key: FilterKey | null) {
+  stateFilter = key;
+  keptRow = null;
+  renderSidebar();
+}
+
+function setupFilters() {
+  for (const { key, state, label } of FILTERS) {
+    const button = document.createElement("button");
+    button.type = "button";
+    const count = document.createElement("span");
+    const mark = statusMark({ state, title: "" }, 12);
+    mark.removeAttribute("role");
+    mark.setAttribute("aria-hidden", "true");
+    button.append(mark, count);
+    button.onclick = () => setFilter(stateFilter === key ? null : key);
+    button.dataset.label = label;
+    filterButtons.set(key, { button, count });
+    $("filters").append(button);
+  }
+}
+
+function renderFilters() {
+  const counts = filterCounts(workspaces);
+  $("filters").classList.toggle("filtering", stateFilter !== null);
+  for (const [key, { button, count }] of filterButtons) {
+    const n = counts[key];
+    count.textContent = n > 99 ? "99+" : `${n}`;
+    button.classList.toggle("zero", n === 0);
+    button.setAttribute("aria-pressed", String(stateFilter === key));
+    button.setAttribute("aria-label", `${button.dataset.label}: ${n}`);
+    button.title = stateFilter === key ? `${button.dataset.label} (click to show all)` : `${button.dataset.label}`;
+  }
+}
+
+/// Top to bottom: Pinned, Terminals, Agents, Folders. Children stay under their parent, wherever the parent is, sorted
+/// the way the parent's section is.
 function renderSidebar() {
+  renderFilters();
   if (pressed) {
     pressStale = true;
     return;
@@ -1170,96 +1222,174 @@ function renderSidebar() {
   perf.sidebar(performance.now() - start);
 }
 
+/// What the state filter leaves of the sidebar, or null while it is off.
+type Filtered = ReturnType<typeof filterRows> | null;
+
 function buildSidebar() {
   if (editing && workspaces.some((w) => w.id === editing)) return;
   editing = null;
   if (rowDrag?.moved) return;
+  if (keptRow !== selected) keptRow = null;
+  const filtered: Filtered = stateFilter && filterRows(workspaces, stateFilter, keptRow);
   const ids = new Set(workspaces.map((w) => w.id));
-  const top = workspaces.filter((w) => !w.parent || !ids.has(w.parent));
+  const top = workspaces.filter((w) => (!w.parent || !ids.has(w.parent)) && (!filtered || filtered.shown.has(w.id)));
   const trees = (key: string, list: Workspace[]) =>
-    sortWorkspaces(list, sortOf(key)).map((w) => workspaceTree(w, sortOf(key)));
-  const folderList = sidebarFolders();
+    sortWorkspaces(list, sortOf(key)).map((w) => workspaceTree(w, sortOf(key), filtered, 0));
   const sections: [string, string, HTMLElement[], SortMode[]][] = [
     ["pinned", "Pinned", trees("pinned", top.filter((w) => w.pinned)), ["manual", "name", "color"]],
     [
       "terminals",
-      "Active Terminals",
+      "Terminals",
       trees("terminals", top.filter((w) => !w.pinned && w.kind !== "agent")),
       ["manual", "name", "color"],
     ],
-    [
-      "agents",
-      "Active Agents",
-      trees("agents", top.filter((w) => !w.pinned && w.kind === "agent")),
-      ["manual", "name", "color"],
-    ],
-    [
+    ["agents", "Agents", trees("agents", top.filter((w) => !w.pinned && w.kind === "agent")), ["manual", "name", "color"]],
+  ];
+  if (!filtered) {
+    const byName = sortOf("folders") === "name";
+    sections.push([
       "folders",
       "Folders",
-      sortRows(folderList, sortOf("folders") === "name" ? "name" : "manual", (f) => basename(f.path), () => null, []).map(
-        (f) => folderRow(f, sortOf("folders") !== "name"),
+      sortRows(sidebarFolders(), byName ? "name" : "manual", (f) => basename(f.path), () => null, []).map((f) =>
+        folderRow(f, !byName),
       ),
       ["manual", "name"],
-    ],
-  ];
+    ]);
+  }
   inbox.render();
   prList.render();
   $("sections").replaceChildren(
     ...sections
       .filter(([key, , rows]) => rows.length > 0 || key === "folders")
-      .map(([key, title, rows, modes]) => {
-        const section = document.createElement("section");
-        const head = document.createElement("button");
-        head.className = "section-head";
-        head.textContent = `${collapsed.has(key) ? "▸" : "▾"} ${title}`;
-        const count = document.createElement("span");
-        count.className = "count";
-        count.textContent = rows.length ? `${rows.length}` : "";
-        head.append(count);
-        head.onclick = () => toggleSection(key);
-        const bar = document.createElement("div");
-        bar.className = "section-bar";
-        bar.append(head, sortButton(key, modes));
-        section.append(bar);
-        if (!collapsed.has(key)) {
-          const ul = document.createElement("ul");
-          ul.append(...rows);
-          section.append(ul);
-        }
-        return section;
-      }),
+      .map(([key, title, rows, modes]) => sidebarSection(key, title, rows, modes, !!filtered)),
+    ...(filtered && stateFilter ? [filterNote(stateFilter, filtered.hits.size)] : []),
   );
 }
 
-function workspaceTree(ws: Workspace, sort: SortMode): HTMLLIElement {
+/// Filtered, a section is always open, so its header neither toggles nor counts.
+function sidebarSection(key: string, title: string, rows: HTMLElement[], modes: SortMode[], filtered: boolean): HTMLElement {
+  const section = document.createElement("section");
+  const bar = document.createElement("div");
+  bar.className = "section-bar";
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "section-head";
+  head.append(title);
+  bar.append(head);
+  const open = filtered || !collapsed.has(key);
+  if (filtered) {
+    head.disabled = true;
+  } else {
+    head.classList.toggle("collapsed", !open);
+    head.setAttribute("aria-expanded", String(open));
+    head.append(icon(open ? "chevron-down" : "chevron-right", 12));
+    head.onclick = () => toggleSection(key);
+    const count = document.createElement("span");
+    count.className = "count";
+    count.textContent = rows.length ? `${rows.length}` : "";
+    bar.append(sortButton(key, modes), count);
+  }
+  section.append(bar);
+  if (open) {
+    const ul = document.createElement("ul");
+    ul.append(...rows);
+    section.append(ul);
+  }
+  return section;
+}
+
+function filterNote(key: FilterKey, hits: number): HTMLElement {
+  const note = document.createElement("p");
+  note.className = "filter-note";
+  const all = document.createElement("button");
+  all.type = "button";
+  all.className = "link";
+  all.textContent = "Show all";
+  all.onclick = () => setFilter(null);
+  const text = hits ? `Showing ${hits} of ${workspaces.length}.` : FILTERS.find((f) => f.key === key)?.empty;
+  note.append(`${text} `, all);
+  return note;
+}
+
+function workspaceTree(ws: Workspace, sort: SortMode, filtered: Filtered, depth: number): HTMLLIElement {
   const li = document.createElement("li");
-  li.append(workspaceRow(ws, sort === "manual"));
+  const row = workspaceRow(ws, sort === "manual" && !filtered);
+  row.style.setProperty("--depth", `${depth}`);
+  row.classList.toggle("context", !!filtered && !filtered.full.has(ws.id));
+  li.append(row);
   const children = sortWorkspaces(
-    workspaces.filter((w) => w.parent === ws.id),
+    workspaces.filter((w) => w.parent === ws.id && (!filtered || filtered.shown.has(w.id))),
     sort,
   );
   if (children.length) {
     const ul = document.createElement("ul");
-    ul.append(...children.map((w) => workspaceTree(w, sort)));
+    ul.append(...children.map((w) => workspaceTree(w, sort, filtered, depth + 1)));
     li.append(ul);
   }
   return li;
 }
 
+/// A row's two lines: the name with whatever sits beside it, and where it works across the full width below.
+function rowText(line: HTMLElement, where: string): HTMLElement {
+  const text = document.createElement("div");
+  text.className = "text";
+  const sub = document.createElement("span");
+  sub.className = "sub";
+  sub.textContent = where;
+  text.append(line, sub);
+  return text;
+}
+
+/// A small icon in a row, with a number when there is something to count.
+function rowBadge(name: IconName, className: string, title: string, count?: number): HTMLElement {
+  const badge = document.createElement("span");
+  badge.className = `row-badge ${className}`.trim();
+  badge.title = title;
+  badge.append(icon(name, 13));
+  if (count !== undefined) badge.append(`${count}`);
+  return badge;
+}
+
+/// Time in the current status, kept current by `tickSince`; null when ftmd does not say or the status means nothing.
+function sinceLabel(ws: Workspace, state: string): HTMLElement | null {
+  const at = state === "terminal" ? null : parseSince(ws.status_since);
+  if (at === null) return null;
+  const label = document.createElement("span");
+  label.className = "since";
+  label.dataset.since = `${at}`;
+  label.textContent = elapsed(at, Date.now());
+  return label;
+}
+
+function tickSince() {
+  if (document.visibilityState !== "visible") return;
+  const now = Date.now();
+  for (const label of document.querySelectorAll<HTMLElement>("#sections .since")) {
+    const text = elapsed(Number(label.dataset.since), now);
+    if (label.textContent !== text) label.textContent = text;
+  }
+}
+setInterval(tickSince, 10_000);
+document.addEventListener("visibilitychange", tickSince);
+
 /// `draggable` while its section is in manual order.
 function workspaceRow(ws: Workspace, draggable: boolean): HTMLElement {
   const row = document.createElement("div");
-  row.className = "ws" + (ws.id === selected ? " selected" : "");
+  const dot = statusDot(ws);
+  row.className = `ws is-${dot.state}`;
+  row.classList.toggle("selected", ws.id === selected);
   row.dataset.id = ws.id;
   if (ws.color) {
     row.classList.add("colored");
     row.style.setProperty("--ws-color", workspaceColor(ws.color));
   }
-  row.title = [displayName(ws) === ws.name ? ws.name : `${displayName(ws)} (${ws.name})`, ws.kind, ws.cwd].join("\n");
-  const dot = document.createElement("span");
-  Object.assign(dot, statusDot(ws));
-  const text = document.createElement("div");
-  text.className = "text";
+  row.title = [
+    displayName(ws) === ws.name ? ws.name : `${displayName(ws)} (${ws.name})`,
+    ws.kind,
+    ...new Set([location(ws), tilde(ws.cwd)]),
+  ].join("\n");
+  const mark = document.createElement("span");
+  mark.className = "mark";
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = displayName(ws);
@@ -1267,52 +1397,32 @@ function workspaceRow(ws: Workspace, draggable: boolean): HTMLElement {
     e.stopPropagation();
     startRename(ws.id);
   };
-  const sub = document.createElement("span");
-  sub.className = "sub";
-  sub.textContent = location(ws);
-  text.append(name, sub);
-  row.append(dot, text);
+  const line = document.createElement("div");
+  line.className = "line";
+  line.append(name);
   const waiting = descendantsNeedingInput(ws.id);
   if (waiting > 0) {
-    const badge = document.createElement("span");
-    badge.className = "badge";
-    badge.textContent = `${waiting}`;
-    badge.title = `${waiting} agent${waiting === 1 ? "" : "s"} below need input`;
-    row.append(badge);
+    line.append(rowBadge("needs_input", "urgent", `${waiting} agent${waiting === 1 ? "" : "s"} below need input`, waiting));
   }
   const asked = tasksEnabled ? inbox.openFor(ws.id) : 0;
   if (asked > 0) {
-    const tasks = document.createElement("span");
-    tasks.className = "task-badge";
-    tasks.textContent = `${asked}`;
-    tasks.title = `${asked} open task${asked === 1 ? "" : "s"} in the Tasks panel`;
-    row.append(tasks);
+    line.append(rowBadge("tasks", "", `${asked} open task${asked === 1 ? "" : "s"} in the Tasks panel`, asked));
   }
   const prs = prsEnabled ? prList.openFor(ws.id) : { open: 0, attention: false };
   if (prs.open > 0) {
-    const badge = document.createElement("span");
-    badge.className = "pr-badge";
-    badge.classList.toggle("urgent", prs.attention);
-    badge.textContent = `PR ${prs.open}`;
-    badge.title = `${prs.open} open PR${prs.open === 1 ? "" : "s"}${prs.attention ? ", some with failing checks or changes requested" : ""}`;
-    row.append(badge);
+    const title = `${prs.open} open PR${prs.open === 1 ? "" : "s"}${prs.attention ? ", some with failing checks or changes requested" : ""}`;
+    line.append(rowBadge("pr", prs.attention ? "urgent" : "", title, prs.open));
   }
-  if (viewer.unread(ws.id)) {
-    const shown = document.createElement("span");
-    shown.className = "artifact-badge";
-    shown.textContent = "◧";
-    shown.title = "A file was shown in this workspace's viewer";
-    row.append(shown);
-  }
-  const close = document.createElement("button");
-  close.className = "close";
-  close.textContent = "×";
-  close.title = "Close workspace";
+  if (viewer.unread(ws.id)) line.append(rowBadge("file", "shown", "A file was shown in this workspace's viewer"));
+  const since = sinceLabel(ws, dot.state);
+  if (since) line.append(since);
+  const close = iconButton("close", "Close workspace", "close", 13);
   close.onclick = (e) => {
     e.stopPropagation();
     closeWorkspace(ws.id);
   };
-  row.append(close);
+  line.append(close);
+  row.append(mark, statusMark(dot), rowText(line, location(ws)));
   if (draggable) {
     startRowDrag(
       row,
@@ -1324,11 +1434,12 @@ function workspaceRow(ws: Workspace, draggable: boolean): HTMLElement {
   row.onclick = () => {
     if (swallowRowClick) return;
     selected = ws.id;
+    if (stateFilter) keptRow = ws.id;
     render();
   };
   row.oncontextmenu = (e) => {
     e.preventDefault();
-    const items: [string, () => void][] = [["Rename", () => startRename(ws.id)]];
+    const items: MenuItem[] = [["Rename", () => startRename(ws.id)]];
     if (!ws.parent || !workspaces.some((w) => w.id === ws.parent)) {
       items.push([ws.pinned ? "Unpin" : "Pin", () => request({ op: "pin", id: ws.id, pinned: !ws.pinned }).catch(console.error)]);
     }
@@ -1426,14 +1537,14 @@ function setColor(ws: Workspace, color: string | null) {
 function showColorMenu(x: number, y: number, ws: Workspace) {
   showMenu(x, y, [
     ...WORKSPACE_COLORS.map((c): MenuItem => [
-      c[0].toUpperCase() + c.slice(1) + (ws.color === c ? " ✓" : ""),
+      c[0].toUpperCase() + c.slice(1),
       () => setColor(ws, c),
-      workspaceColor(c),
+      { swatch: workspaceColor(c), checked: ws.color === c },
     ]),
-    ...(ws.color?.startsWith("#") ? [[`${ws.color} ✓`, () => {}, ws.color] as MenuItem] : []),
-    ["Random", () => setColor(ws, "random"), chipBackground("random")],
+    ...(ws.color?.startsWith("#") ? [[ws.color, () => {}, { swatch: ws.color, checked: true }] as MenuItem] : []),
+    ["Random", () => setColor(ws, "random"), { swatch: chipBackground("random") }],
     ["Custom…", () => pickColor(x, y, ws.color, (hex) => setColor(ws, hex))],
-    [ws.color ? "None" : "None ✓", () => setColor(ws, null)],
+    ["None", () => setColor(ws, null), { checked: !ws.color }],
   ]);
 }
 
@@ -1469,17 +1580,16 @@ function setFolderColor(folder: Folder, color: string | null) {
 /// The color workspaces spawned from the folder get: the app's setting unless the folder has its own.
 function showFolderColorMenu(x: number, y: number, folder: Folder) {
   const own = folder.color ?? null;
-  const check = (c: string | null) => (own === c ? " ✓" : "");
   showMenu(x, y, [
-    [`Use global setting${check(null)}`, () => setFolderColor(folder, null)],
-    [`None${check("none")}`, () => setFolderColor(folder, "none")],
+    ["Use global setting", () => setFolderColor(folder, null), { checked: own === null }],
+    ["None", () => setFolderColor(folder, "none"), { checked: own === "none" }],
     ...WORKSPACE_COLORS.map((c): MenuItem => [
-      c[0].toUpperCase() + c.slice(1) + check(c),
+      c[0].toUpperCase() + c.slice(1),
       () => setFolderColor(folder, c),
-      workspaceColor(c),
+      { swatch: workspaceColor(c), checked: own === c },
     ]),
-    ...(own?.startsWith("#") ? [[`${own} ✓`, () => {}, own] as MenuItem] : []),
-    [`Random${check("random")}`, () => setFolderColor(folder, "random"), chipBackground("random")],
+    ...(own?.startsWith("#") ? [[own, () => {}, { swatch: own, checked: true }] as MenuItem] : []),
+    ["Random", () => setFolderColor(folder, "random"), { swatch: chipBackground("random"), checked: own === "random" }],
     ["Custom…", () => pickColor(x, y, own, (hex) => setFolderColor(folder, hex))],
   ]);
 }
@@ -1508,7 +1618,7 @@ function openIn(target: string, path: string) {
     });
 }
 
-const openInItems = (path: string): [string, () => void][] => openTargets.map((t) => [t.label, () => openIn(t.id, path)]);
+const openInItems = (path: string): MenuItem[] => openTargets.map((t) => [t.label, () => openIn(t.id, path)]);
 
 function closeWorkspace(id: Id) {
   request({ op: "close", id, remove_worktree: false }).catch(console.error);
@@ -1643,12 +1753,9 @@ function folderRow(folder: Folder, draggable: boolean): HTMLLIElement {
       });
     },
   );
+  const git = gitInfo.get(folder.path);
+  const branch = git?.branch === "HEAD" ? "detached" : git?.branch;
   row.title = folder.path;
-  const icon = document.createElement("span");
-  icon.className = "folder-icon";
-  icon.textContent = "▢";
-  const text = document.createElement("div");
-  text.className = "text";
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = basename(folder.path);
@@ -1659,17 +1766,9 @@ function folderRow(folder: Folder, draggable: boolean): HTMLLIElement {
     chip.title = `New workspaces here: ${folder.color}`;
     name.prepend(chip);
   }
-  const sub = document.createElement("span");
-  sub.className = "sub";
-  const git = gitInfo.get(folder.path);
-  sub.textContent = git ? `${git.branch === "HEAD" ? "detached" : git.branch}` : tilde(folder.path);
-  text.append(name, sub);
-  const add = document.createElement("button");
-  add.className = "close";
-  add.textContent = "+";
-  add.title = "New workspace here";
+  const add = iconButton("plus", "New workspace here", "close", 13);
   const menu = (x: number, y: number) => {
-    const items: [string, () => void][] = [
+    const items: MenuItem[] = [
       ["Agent", () => spawnAt("agent", folder.path)],
       ["Terminal", () => spawnAt("terminal", folder.path)],
     ];
@@ -1693,7 +1792,10 @@ function folderRow(folder: Folder, draggable: boolean): HTMLLIElement {
       ["Remove from list", () => request({ op: "remove_folder", path: folder.path }).catch(console.error)],
     ]);
   };
-  row.append(icon, text, add);
+  const line = document.createElement("div");
+  line.className = "line";
+  line.append(name, add);
+  row.append(icon("folder"), rowText(line, branch ?? tilde(folder.path)));
   li.append(row);
   return li;
 }
@@ -1823,22 +1925,25 @@ function startRename(id: Id) {
   input.select();
 }
 
-/// A menu entry: its label, what it does, and optionally a color swatch shown before the label.
-type MenuItem = [string, () => void, string?];
+/// A menu entry: its label, what it does, and optionally a color swatch before the label or a check mark after it.
+type MenuItem = [string, () => void, { swatch?: string; checked?: boolean }?];
 
 function showMenu(x: number, y: number, items: MenuItem[]) {
   closeMenu();
   const menu = document.createElement("div");
   menu.id = "menu";
-  for (const [label, action, swatch] of items) {
+  for (const [label, action, { swatch, checked } = {}] of items) {
     const item = document.createElement("button");
-    item.textContent = label;
     if (swatch) {
       const chip = document.createElement("span");
       chip.className = "swatch";
       chip.style.background = swatch;
-      item.prepend(chip);
+      item.append(chip);
     }
+    const text = document.createElement("span");
+    text.textContent = label;
+    item.append(text);
+    if (checked) item.append(icon("check", 13));
     item.onclick = () => {
       closeMenu();
       action();
@@ -1907,27 +2012,45 @@ function renderTabs() {
   const ws = selectedWorkspace();
   if (!ws) return;
   const current = currentTab();
-  ws.tabs.forEach((tab, i) => {
+  const list = document.createElement("div");
+  list.className = "tab-list";
+  ws.tabs.forEach((tab) => {
     const b = document.createElement("button");
-    b.textContent = `${i + 1}`;
-    b.className = tab.id === current?.id ? "active" : "";
+    b.type = "button";
+    b.className = "tab";
+    b.classList.toggle("active", tab.id === current?.id);
+    if (tab.id === current?.id) b.setAttribute("aria-current", "true");
+    b.dataset.tab = tab.id;
+    const label = document.createElement("span");
+    label.className = "label";
+    b.append(icon("terminal"), label);
     b.onclick = () => {
       activeTab.set(ws.id, tab.id);
       render();
     };
-    nav.append(b);
+    list.append(b);
   });
-  const add = document.createElement("button");
-  add.textContent = "+";
-  add.title = "New tab";
-  add.onclick = newTab;
-  nav.append(add);
+  const add = iconButton("plus", "New tab", "new-tab");
+  add.onclick = () => newTab().catch(console.error);
+  nav.append(list, add);
   const control = openInControl(ws.cwd);
   if (control) nav.append(control);
+  nameTabs();
 }
 
-const OPEN_ICON =
-  '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+/// Names the tabs on screen after the program in their first pane, by number while it has not said.
+function nameTabs() {
+  const tabs = selectedWorkspace()?.tabs ?? [];
+  for (const b of document.querySelectorAll<HTMLElement>("#tabs .tab[data-tab]")) {
+    const i = tabs.findIndex((t) => t.id === b.dataset.tab);
+    if (i < 0) continue;
+    const name = tabName(views.get(panesOf(tabs[i].layout)[0])?.title);
+    const label = b.querySelector(".label");
+    const text = name ?? `${i + 1}`;
+    if (label && label.textContent !== text) label.textContent = text;
+    b.title = name ? `Tab ${i + 1}: ${name}` : `Tab ${i + 1}`;
+  }
+}
 
 /// The main click opens VS Code (or the first installed target without it); the chevron lists every target.
 function openInControl(path: string): HTMLElement | null {
@@ -1936,14 +2059,10 @@ function openInControl(path: string): HTMLElement | null {
   const group = document.createElement("div");
   group.className = "open-in";
   const button = document.createElement("button");
-  button.innerHTML = OPEN_ICON;
-  button.append(main.name);
+  button.append(icon("external"), main.name);
   button.title = `Open ${tilde(path)} in ${main.name}`;
   button.onclick = () => openIn(main.id, path);
-  const more = document.createElement("button");
-  more.className = "chevron";
-  more.textContent = "▾";
-  more.title = "Open in…";
+  const more = iconButton("chevron-down", "Open in…", "chevron", 12);
   more.onclick = () => {
     const r = group.getBoundingClientRect();
     showMenu(r.left, r.bottom + 2, openInItems(path));
@@ -2062,10 +2181,7 @@ function notice(
     }
     body.append(row);
   }
-  const close = document.createElement("button");
-  close.className = "notice-close";
-  close.textContent = "×";
-  close.title = "Dismiss";
+  const close = iconButton("close", "Dismiss", "notice-close", 13);
   close.onclick = () => {
     el.remove();
     onClose?.();
@@ -2326,6 +2442,8 @@ getCurrentWebview()
     v.term.focus();
   })
   .catch(console.error);
+for (const el of document.querySelectorAll<HTMLElement>("[data-icon]")) el.prepend(icon(el.dataset.icon as IconName));
+setupFilters();
 setupSidebarResize();
 setupSpawnDialog();
 setupSettingsDialog();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type PanelEl, type TabEl, Tabs, tabTarget } from "../src/tabs.ts";
+import { tabName, type PanelEl, type TabEl, Tabs, tabTarget } from "../src/tabs.ts";
 
 test("arrows wrap, Home and End jump, other keys are not navigation", () => {
   const all = [true, true, true, true];
@@ -87,4 +87,11 @@ test("hiding the open tab moves to the first visible one, and hidden tabs cannot
   t.setHidden("b", false);
   t.select("b");
   assert.equal(t.current, "b");
+});
+
+test("a tab is named by its pane's title without the animated glyph", () => {
+  assert.equal(tabName("✳ Fix the bounds"), "Fix the bounds");
+  assert.equal(tabName("⠂ Fix the bounds "), "Fix the bounds");
+  assert.equal(tabName("~/dev/ftm"), "~/dev/ftm");
+  for (const none of [undefined, "", " ✳ "]) assert.equal(tabName(none), null);
 });

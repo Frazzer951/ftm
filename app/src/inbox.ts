@@ -1,5 +1,6 @@
 import DOMPurify from "dompurify";
 import { marked } from "marked";
+import { icon, iconButton, statusMark } from "./icons.ts";
 import { openableUrl } from "./links.ts";
 import { exitedNote, ownerName, replyKey, type Task, taskGroups } from "./tasks.ts";
 
@@ -8,7 +9,7 @@ export interface InboxHost<W> {
   name(ws: W): string;
   /// CSS color of the workspace's stripe, if it has one.
   color(ws: W): string | null;
-  dot(ws: W): { className: string; title: string };
+  dot(ws: W): { state: string; title: string };
   select(id: string): void;
   request(req: object): Promise<unknown>;
   openUrl(url: string): void;
@@ -124,10 +125,8 @@ export class Inbox<W extends { id: string }> {
       agent.classList.add("colored");
       agent.style.setProperty("--ws-color", color);
     }
-    const dot = el("span");
-    if (ws) Object.assign(dot, this.host.dot(ws));
     const name = el("span", "name", ws ? this.host.name(ws) : ownerName(tasks[0]));
-    agent.append(dot, name);
+    agent.append(el("span", "mark"), ...(ws ? [statusMark(this.host.dot(ws))] : []), name);
     if (ws) {
       agent.title = "Show this agent";
       agent.onclick = () => this.host.select(id);
@@ -146,16 +145,16 @@ export class Inbox<W extends { id: string }> {
     const item = el("div", `task ${t.kind}`);
     item.dataset.id = `${t.id}`;
     const head = el("div", "task-head");
-    const icon = el("span", "task-icon", t.kind === "flag" ? "⚑" : "?");
-    icon.title = t.kind === "flag" ? "Flag (FYI)" : "Decision";
+    const kind = el("span", "task-icon");
+    kind.append(icon(t.kind === "flag" ? "flag" : "needs_input"));
+    kind.title = t.kind === "flag" ? "Flag (FYI)" : "Decision";
     const title = el("span", "task-title");
     title.append(el("span", "task-num", `#${t.id}`), t.title);
     title.title = `#${t.id} ${t.title}`;
-    head.append(icon, title);
+    head.append(kind, title);
     if (t.body) {
       const open = this.expanded.has(t.id);
-      const more = el("button", "task-more", open ? "▾" : "▸");
-      more.title = open ? "Hide details" : "Show details";
+      const more = iconButton(open ? "chevron-down" : "chevron-right", open ? "Hide details" : "Show details", "task-more", 13);
       head.append(more);
       head.classList.add("expandable");
       head.onclick = () => {
@@ -164,8 +163,7 @@ export class Inbox<W extends { id: string }> {
       };
     }
     if (t.kind === "decision") {
-      const close = el("button", "close", "×");
-      close.title = "Dismiss without answering";
+      const close = iconButton("close", "Dismiss without answering", "close", 13);
       close.disabled = busy;
       close.onclick = (e) => {
         e.stopPropagation();

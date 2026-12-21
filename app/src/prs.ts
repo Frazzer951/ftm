@@ -1,3 +1,5 @@
+import { icon, iconButton, type IconName, statusMark } from "./icons.ts";
+
 /// A PR ftmd watches for an agent (`ftm pr track`, or the `gh pr create` hook), as it sends them in `Event::Prs`.
 export interface Pr {
   repo: string;
@@ -74,28 +76,28 @@ export class PrAlerts {
   }
 }
 
-const STATE_ICON: Record<Pr["state"], [string, string]> = {
-  unknown: ["…", "Not polled yet"],
-  open: ["●", "Open"],
-  draft: ["◌", "Draft"],
-  merged: ["✓", "Merged"],
-  closed: ["✕", "Closed without merging"],
-  other: ["?", "Unknown state"],
+const STATE_ICON: Record<Pr["state"], [IconName, string]> = {
+  unknown: ["unknown", "Not polled yet"],
+  open: ["pr", "Open"],
+  draft: ["pr-draft", "Draft"],
+  merged: ["pr-merged", "Merged"],
+  closed: ["pr-closed", "Closed without merging"],
+  other: ["unknown", "Unknown state"],
 };
 
-const CHECKS: Record<Pr["checks"], [string, string] | null> = {
+const CHECKS: Record<Pr["checks"], string | null> = {
   none: null,
-  pending: ["checks …", "Checks running"],
-  pass: ["checks ✓", "Checks passed"],
-  fail: ["checks ✗", "Checks failed"],
+  pending: "Checks running",
+  pass: "Checks passed",
+  fail: "Checks failed",
   other: null,
 };
 
-const REVIEW: Record<Pr["review"], [string, string] | null> = {
+const REVIEW: Record<Pr["review"], string | null> = {
   none: null,
-  review_required: ["review needed", "Review required"],
-  approved: ["approved", "Approved"],
-  changes_requested: ["changes requested", "Changes requested"],
+  review_required: "Needs review",
+  approved: "Approved",
+  changes_requested: "Changes requested",
   other: null,
 };
 
@@ -103,7 +105,7 @@ export interface PrHost<W> {
   workspaces(): W[];
   name(ws: W): string;
   color(ws: W): string | null;
-  dot(ws: W): { className: string; title: string };
+  dot(ws: W): { state: string; title: string };
   select(id: string): void;
   request(req: object): Promise<unknown>;
   openUrl(url: string): void;
@@ -206,10 +208,8 @@ export class PrList<W extends { id: string }> {
       agent.classList.add("colored");
       agent.style.setProperty("--ws-color", color);
     }
-    const dot = el("span");
-    if (g.ws) Object.assign(dot, this.host.dot(g.ws));
     const label = g.ws ? this.host.name(g.ws) : g.workspace ? "(closed workspace)" : "Unclaimed (owner closed)";
-    agent.append(dot, el("span", "name", label));
+    agent.append(el("span", "mark"), ...(g.ws ? [statusMark(this.host.dot(g.ws))] : []), el("span", "name", label));
     if (g.ws) {
       agent.title = "Show this agent";
       agent.onclick = () => this.host.select(g.workspace);
@@ -223,8 +223,9 @@ export class PrList<W extends { id: string }> {
     if (needsWork(p)) item.classList.add("attention");
     const head = el("div", "task-head");
     const [glyph, what] = STATE_ICON[p.state] ?? STATE_ICON.other;
-    const icon = el("span", "pr-icon", glyph);
-    icon.title = what;
+    const state = el("span", "pr-icon");
+    state.append(icon(glyph));
+    state.title = what;
     const link = el("a", "pr-title");
     link.href = p.url;
     link.append(el("span", "pr-ref", `${p.repo}#${p.number}`), " ", p.title || "");
@@ -233,19 +234,17 @@ export class PrList<W extends { id: string }> {
       e.preventDefault();
       this.host.openUrl(p.url);
     };
-    const untrack = el("button", "close", "×");
-    untrack.title = "Stop tracking";
+    const untrack = iconButton("close", "Stop tracking", "close", 13);
     untrack.onclick = () => this.untrack(p);
-    head.append(icon, link, untrack);
+    head.append(state, link, untrack);
     item.append(head);
-    const chips = [CHECKS[p.checks], finished(p) ? null : REVIEW[p.review]].filter((c): c is [string, string] => !!c);
-    if (chips.length) {
+    const chips: [string, string | null][] = [
+      [`checks-${p.checks}`, CHECKS[p.checks]],
+      [`review-${p.review}`, finished(p) ? null : REVIEW[p.review]],
+    ];
+    if (chips.some(([, text]) => text)) {
       const row = el("div", "pr-chips");
-      chips.forEach(([text, title], i) => {
-        const chip = el("span", `pr-chip ${i === 0 ? `checks-${p.checks}` : `review-${p.review}`}`, text);
-        chip.title = title;
-        row.append(chip);
-      });
+      for (const [name, text] of chips) if (text) row.append(el("span", `pr-chip ${name}`, text));
       item.append(row);
     }
     const error = this.errors.get(prKey(p)) ?? p.error;

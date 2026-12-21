@@ -20,5 +20,5 @@ the default one), so panes survive the app quitting. Set `FTM_SOCKET=/tmp/ftm-de
 | Split down | Cmd+Shift+D | Ctrl+Shift+E |
 | Close pane | Cmd+W | Ctrl+Shift+W |
 
-Settings (⚙ in the sidebar) cover the terminal font, theme and the two status sounds; they are saved to
+Settings (the sliders icon in the sidebar) cover the terminal font, theme and the two status sounds; they are saved to
 `~/.config/ftm/config.toml`, see [Settings](../docs/design.md#settings). Drop your own sounds in `~/.config/ftm/sounds`.

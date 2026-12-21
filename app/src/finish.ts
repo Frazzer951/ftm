@@ -11,11 +11,12 @@ export interface Tracked {
 export const reportsStatus = (w: Pick<Tracked, "kind" | "status">) =>
   w.kind === "agent" || (w.status !== "starting" && w.status !== "done");
 
-/// The sidebar dot's class and tooltip.
-export function statusDot(w: Pick<Tracked, "kind" | "status" | "unseen">): { className: string; title: string } {
-  if (w.unseen) return { className: "dot unseen", title: "done, unseen" };
-  if (!reportsStatus(w)) return { className: "dot none", title: "" };
-  return { className: `dot ${w.status}`, title: w.status.replace("_", " ") };
+/// What a workspace's status mark shows, and its tooltip: finished but not looked at first, then the status, or
+/// `terminal` for one whose status means nothing.
+export function statusDot(w: Pick<Tracked, "kind" | "status" | "unseen">): { state: string; title: string } {
+  if (w.unseen) return { state: "unseen", title: "done, unseen" };
+  if (!reportsStatus(w)) return { state: "terminal", title: "terminal" };
+  return { state: w.status, title: w.status.replace("_", " ") };
 }
 
 interface Snapshot {

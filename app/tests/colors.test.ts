@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   chipBackground,
@@ -60,22 +61,46 @@ test("chrome colors for a dark and a light theme", () => {
   assert.ok(luminance(light.vars["--sidebar"]) < 1);
 });
 
-test("status dots read against the sidebar even on a dim palette", () => {
-  const dim = palette.map(() => "#262626");
-  const { vars } = chromeColors("#1e1e1e", "#d4d4d4", dim);
-  for (const [name, min] of [
-    ["--status-starting", 2.5],
-    ["--status-working", 2.5],
-    ["--status-needs-input", 2.5],
-    ["--status-unseen", 2.5],
-    ["--status-idle", 2],
-    ["--accent", 2],
-    ["--success", 2.5],
-    ["--merged", 2.5],
-    ["--muted", 3],
-  ] as const) {
-    assert.ok(contrast(vars[name], vars["--sidebar"]) >= min, `${name} ${vars[name]} on ${vars["--sidebar"]}`);
+const TEXT = ["--text", "--text-strong", "--muted", "--link", "--danger", "--warning", "--status-needs-input"];
+const MARKS = ["--accent", "--success", "--merged", "--status-starting", "--status-working", "--status-idle", "--status-unseen"];
+const ROWS = ["--sidebar", "--hover", "--selected", "--alert"];
+
+function assertReads(name: string, vars: Record<string, string>) {
+  for (const on of [...ROWS, "--bg", "--surface"]) {
+    for (const text of TEXT) {
+      const c = contrast(vars[text], vars[on]);
+      assert.ok(c >= 4.5, `${name}: ${text} ${vars[text]} on ${on} ${vars[on]} is ${c.toFixed(2)}`);
+    }
+    for (const mark of MARKS) {
+      const c = contrast(vars[mark], vars[on]);
+      assert.ok(c >= 3, `${name}: ${mark} ${vars[mark]} on ${on} ${vars[on]} is ${c.toFixed(2)}`);
+    }
   }
+}
+
+test("text and status marks read on every row background, even on a dim palette", () => {
+  const dim = palette.map(() => "#262626");
+  assertReads("dim dark", chromeColors("#1e1e1e", "#d4d4d4", dim).vars);
+  assertReads("dim light", chromeColors("#ffffff", "#333333", palette.map(() => "#eeeeee")).vars);
+});
+
+test("text and status marks read on every bundled theme", () => {
+  const root = new URL("../src-tauri/themes/", import.meta.url);
+  const files = ["Supacode Dark", "Supacode Light", ...readdirSync(new URL("upstream/", root)).map((f) => `upstream/${f}`)];
+  let checked = 0;
+  for (const file of files) {
+    const text = readFileSync(new URL(encodeURI(file), root), "utf8");
+    const value = (key: string) => text.match(new RegExp(`^${key}\\s*=\\s*#?([0-9a-f]{6})\\s*$`, "im"))?.[1];
+    const [bg, fg] = [value("background"), value("foreground")];
+    if (!bg || !fg) continue;
+    const colors = palette.map((c, i) => {
+      const own = value(`palette\\s*=\\s*${i}`);
+      return own ? `#${own}` : c;
+    });
+    assertReads(file, chromeColors(`#${bg}`, `#${fg}`, colors).vars);
+    checked++;
+  }
+  assert.ok(checked >= 10, `only ${checked} themes were readable`);
 });
 
 test("workspace colors are the names ftmd accepts, each clearly apart from the others", () => {
