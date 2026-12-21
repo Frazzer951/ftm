@@ -36,7 +36,12 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
   return node;
 };
 
-/// Every agent's open tasks, in the viewer panel's Tasks tab. It redraws only when what it shows changes, so a reply
+function fitReply(box: HTMLTextAreaElement) {
+  box.style.height = "auto";
+  box.style.height = box.scrollHeight ? `${Math.min(box.scrollHeight, 160)}px` : "";
+}
+
+/// Every agent's open tasks, in the Tasks panel. It redraws only when what it shows changes, so a reply
 /// being typed keeps its focus and caret through the tree updates every status change brings.
 export class Inbox<W extends { id: string }> {
   private tasks: Task[] = [];
@@ -101,9 +106,9 @@ export class Inbox<W extends { id: string }> {
         : null;
 
     if (!groups.length) {
-      this.root.replaceChildren(
-        el("p", "message", "No open tasks. Agents post them with ftm ask (decisions) and ftm flag (FYI)."),
-      );
+      const empty = el("div", "side-empty");
+      empty.append(el("p", "", "No open tasks"), "Agents' questions (ftm ask) and notes (ftm flag) show up here.");
+      this.root.replaceChildren(empty);
       return;
     }
     this.root.replaceChildren(...groups.map((g) => this.group(g.workspace, g.ws, g.tasks)));
@@ -115,6 +120,11 @@ export class Inbox<W extends { id: string }> {
         box.setSelectionRange(focused.start, focused.end);
       }
     }
+  }
+
+  /// Sizes the reply boxes to their text, which can't be measured while the panel is off screen.
+  fitReplies() {
+    for (const box of this.root.querySelectorAll<HTMLTextAreaElement>(".task-reply")) fitReply(box);
   }
 
   private group(id: string, ws: W | undefined, tasks: Task[]): HTMLElement {
@@ -216,20 +226,16 @@ export class Inbox<W extends { id: string }> {
     reply.title = "Enter sends, Shift+Enter adds a line";
     reply.value = this.drafts.get(t.id) ?? "";
     reply.disabled = busy;
-    const fit = () => {
-      reply.style.height = "auto";
-      reply.style.height = `${Math.min(reply.scrollHeight, 160)}px`;
-    };
     reply.oninput = () => {
       this.drafts.set(t.id, reply.value);
-      fit();
+      fitReply(reply);
     };
     reply.onkeydown = (e) => {
       if (replyKey(e) !== "send") return;
       e.preventDefault();
       if (reply.value.trim()) this.answer(t, reply.value);
     };
-    requestAnimationFrame(fit);
+    requestAnimationFrame(() => fitReply(reply));
     item.append(reply);
     const error = this.errors.get(t.id);
     if (error) item.append(el("div", "task-error", error));
