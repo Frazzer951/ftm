@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.32] - 2026-12-21
+
+### App
+
+- feat(app): quieter sidebar with a filter for agents that need you, are unread or are working
+- fix(app): keep the clicked row in a filtered sidebar while it is selected
+- feat(app): tasks, PRs and the file viewer as panels that stack, collapse or share tabs
+- fix(app): read a file once while it loads, however often the viewer updates
+- fix(app): keep the right side's buttons visible on light themes
+- feat(app): dock the file viewer on the right side, in the left sidebar or as a tab
+- fix(app): cancel a panel drag when the window loses focus or the handle is redrawn
+
 ## [0.1.31] - 2026-12-15
 
 ### Other
