@@ -81,7 +81,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 }
 #sections { overflow-y: auto; flex: 1; padding: 0 8px 12px; }
 #side { position: relative; width: clamp(240px, var(--viewer-width, 480px), 70vw); flex: none; background: var(--sidebar); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-width: 0; }
-#side { container: side / inline-size; }
+#side { container: side / inline-size; --button: color-mix(in srgb, var(--text) 10%, var(--sidebar)); --button-hover: color-mix(in srgb, var(--text) 16%, var(--sidebar)); }
 #side[hidden], #side [hidden] { display: none; }
 #side.strip-only { width: 41px; }
 #side .resize { position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; z-index: 5; cursor: col-resize; }
