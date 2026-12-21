@@ -37,6 +37,13 @@ export class PanelDrag {
       },
       true,
     );
+    // An interrupted drag brings no release to its handle: the window lost focus, or a redraw replaced the handle, whose
+    // lost capture is then reported on the document. After a drop there is no drag left to cancel.
+    const interrupted = () => {
+      if (this.drag) this.end(false);
+    };
+    window.addEventListener("blur", interrupted);
+    document.addEventListener("lostpointercapture", interrupted);
   }
 
   get active(): boolean {
