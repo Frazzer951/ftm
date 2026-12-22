@@ -43,7 +43,7 @@ pub enum Install {
     /// One of `PACMAN_PACKAGES`.
     Pacman {
         package: String,
-        /// One of paru's PKGBUILD repositories has the stable package this install updates to.
+        /// One of paru's PKGBUILD repositories has `package`.
         paru: bool,
     },
     /// The `frazzer951/ftm` Homebrew cask, with the `brew` that manages it.
@@ -76,7 +76,7 @@ impl Install {
                 paru: false,
             },
             "paru" => Install::Pacman {
-                package: "ftm".into(),
+                package: "ftm-bin".into(),
                 paru: true,
             },
             "brew" => Install::Brew {
@@ -210,9 +210,8 @@ fn detect(exe: &Path, os: Os, homebrew: &[PathBuf], system: &impl System) -> Ins
         Os::Linux if exe.starts_with("/usr/bin") => {
             let owner = |manager, names: &[&str]| system.owner(manager, exe).filter(|pkg| names.contains(&pkg.as_str()));
             if let Some(package) = owner(Manager::Pacman, &PACMAN_PACKAGES) {
-                let stable = arch_package(&package, Channel::Stable);
                 Install::Pacman {
-                    paru: system.paru_packages().iter().any(|p| p == stable),
+                    paru: system.paru_packages().contains(&package),
                     package,
                 }
             } else if owner(Manager::Dpkg, &LINUX_PACKAGES).is_some() {
@@ -368,9 +367,11 @@ fn offer(release: Release, current: &Version, own: Channel, target: Channel, ins
     })
 }
 
-/// Whether `install` gets a release on `target` through paru. Its PKGBUILD repository only has stable releases.
+/// Whether `install` gets a release on `target` through paru, which only upgrades `ftm-bin` to a stable release. paru
+/// takes the first PKGBUILD whose name or `provides` matches, so asking it for `ftm` can install another package that
+/// provides `ftm`, whichever one is installed.
 fn via_paru(install: &Install, target: Channel) -> bool {
-    target == Channel::Stable && matches!(install, Install::Pacman { paru: true, .. })
+    target == Channel::Stable && matches!(install, Install::Pacman { package, paru: true } if package == "ftm-bin")
 }
 
 struct Plan {
@@ -405,21 +406,13 @@ fn plan(install: &Install, version: &str, target: Channel, switch: bool, asset: 
         ))
     };
     let plan = match install {
-        Install::Pacman { package, .. } if via_paru(install, target) => {
-            let package = arch_package(package, target);
-            let compiles = if package == "ftm" {
-                ", compiling FTM on this machine"
-            } else {
-                ""
-            };
-            Plan {
-                how: format!(
-                    "Installed with pacman. Update installs {package} from your paru PKGBUILD repository in a terminal \
-                     workspace{compiles}. paru asks you to review the changes and for your sudo password."
-                ),
-                commands: Some(format!("paru -Sy --pkgbuilds\nparu -S --pkgbuilds {package}")),
-                script: Some(script_around(name, version, switch, &paru_run(package, version))),
-            }
+        Install::Pacman { package, .. } if via_paru(install, target) => Plan {
+            how: format!(
+                "Installed with pacman. Update installs {package} from your paru PKGBUILD repository in a terminal \
+                 workspace. paru asks you to review the changes and for your sudo password."
+            ),
+            commands: Some(format!("paru -Sy --pkgbuilds\nparu -S --pkgbuilds {package}")),
+            script: Some(script_around(name, version, switch, &paru_run(package, version))),
         },
         Install::Pacman { package, .. } => {
             let package = arch_package(package, target);
@@ -845,14 +838,17 @@ mod tests {
 
     #[test]
     fn pacman_source_package_builds_its_own_pkgbuild() {
-        let update = stable_update(&pacman("ftm", false), "x86_64").unwrap();
-        let url = "https://github.com/Frazzer951/ftm/releases/download/v0.1.4/PKGBUILD-ftm";
-        assert_eq!(update.download.as_deref(), Some(url));
-        assert_eq!(
-            update.commands,
-            Some(format!("curl -fLO '{url}'\nmakepkg -si -p PKGBUILD-ftm"))
-        );
-        assert!(update.how.contains("compiling"), "{}", update.how);
+        for paru in [false, true] {
+            let update = stable_update(&pacman("ftm", paru), "x86_64").unwrap();
+            let url = "https://github.com/Frazzer951/ftm/releases/download/v0.1.4/PKGBUILD-ftm";
+            assert_eq!(update.download.as_deref(), Some(url));
+            assert_eq!(
+                update.commands,
+                Some(format!("curl -fLO '{url}'\nmakepkg -si -p PKGBUILD-ftm"))
+            );
+            assert!(update.how.contains("compiling"), "{}", update.how);
+            assert!(!update.script.unwrap().contains("paru"));
+        }
 
         let current = Version::parse("0.1.3").unwrap();
         let no_source = release("v0.1.4", &["PKGBUILD"]);
@@ -862,19 +858,20 @@ mod tests {
     }
 
     #[test]
-    fn paru_updates_the_installed_package() {
-        for (installed, package) in [("ftm", "ftm"), ("ftm-bin", "ftm-bin"), ("ftm-nightly-bin", "ftm-bin")] {
-            let update = stable_update(&pacman(installed, true), "x86_64").unwrap();
-            assert_eq!(update.download, None);
-            assert_eq!(
-                update.commands,
-                Some(format!("paru -Sy --pkgbuilds\nparu -S --pkgbuilds {package}"))
-            );
-            assert!(update.how.contains("paru PKGBUILD repository"), "{}", update.how);
-            assert_eq!(update.how.contains("compiling"), package == "ftm", "{}", update.how);
-            let script = update.script.unwrap();
-            assert!(!script.contains("makepkg") && !script.contains("--noconfirm"), "{script}");
-        }
+    fn paru_updates_ftm_bin() {
+        let update = stable_update(&pacman("ftm-bin", true), "x86_64").unwrap();
+        assert_eq!(update.download, None);
+        assert_eq!(
+            update.commands.as_deref(),
+            Some("paru -Sy --pkgbuilds\nparu -S --pkgbuilds ftm-bin")
+        );
+        assert!(
+            update.how.contains("ftm-bin from your paru PKGBUILD repository"),
+            "{}",
+            update.how
+        );
+        let script = update.script.unwrap();
+        assert!(!script.contains("makepkg") && !script.contains("--noconfirm"), "{script}");
         // The release's PKGBUILDs aren't up, so the repository doesn't have it either.
         let current = Version::parse("0.1.3").unwrap();
         assert!(
@@ -883,11 +880,36 @@ mod tests {
                 &current,
                 Stable,
                 Stable,
-                &pacman("ftm", true),
+                &pacman("ftm-bin", true),
                 "x86_64"
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn leaving_the_nightly_builds_ftm_bin_with_makepkg() {
+        let system = Fake {
+            paru: vec!["ftm", "ftm-bin"],
+            ..owned(Manager::Pacman, "ftm-nightly-bin")
+        };
+        let detected = detect(Path::new("/usr/bin/ftm-app"), Os::Linux, &[], &system);
+        for install in [detected, pacman("ftm-nightly-bin", true)] {
+            let update = offer(
+                release("v0.1.4", &STABLE_ASSETS),
+                &Version::parse("0.1.4-nightly.20261014.11").unwrap(),
+                Nightly,
+                Stable,
+                &install,
+                "x86_64",
+            )
+            .unwrap();
+            let url = "https://github.com/Frazzer951/ftm/releases/download/v0.1.4/PKGBUILD";
+            assert_eq!(update.download.as_deref(), Some(url));
+            assert_eq!(update.commands, Some(format!("curl -fLO '{url}'\nmakepkg -si")));
+            assert!(update.how.contains("ftm-bin PKGBUILD with makepkg"), "{}", update.how);
+            assert!(!update.script.unwrap().contains("paru"));
+        }
     }
 
     #[test]
@@ -914,10 +936,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paru = format!(
-            "paru() {{ echo \"$*\" >>calls; case $1 in -Sy) {refresh};; -Sl) echo 'ftm ftm-bin 9-1'; echo 'ftm ftm {repo_version} [installed]';; esac; }}"
+            "paru() {{ echo \"$*\" >>calls; case $1 in -Sy) {refresh};; -Sl) echo 'ftm ftm 9-1'; echo 'ftm ftm-bin {repo_version} [installed]';; esac; }}"
         );
         let vercmp = r#"vercmp() { [ "$(printf '%s\n' "$2-1" "$1" | sort | tail -n1)" = "$1" ] && echo 0 || echo -1; }"#;
-        let script = script_around("FTM", "0.1.4", false, &paru_run("ftm", "0.1.4"));
+        let script = script_around("FTM", "0.1.4", false, &paru_run("ftm-bin", "0.1.4"));
         let out = Command::new("/bin/sh")
             .args(["-c", &format!("{paru}\n{vercmp}\n{script}")])
             .current_dir(&dir)
@@ -930,7 +952,7 @@ mod tests {
 
     #[test]
     fn paru_script_stops_without_the_new_version() {
-        let install = "-S --pkgbuilds ftm";
+        let install = "-S --pkgbuilds ftm-bin";
         let (ok, calls) = run_paru_script("new", "0.1.4-1", "true");
         assert!(ok && calls.lines().any(|l| l == install), "{calls}");
         let (ok, calls) = run_paru_script("newer", "0.1.5-1", "true");
@@ -1125,7 +1147,7 @@ mod tests {
         for (package, repo, paru) in [
             ("ftm", vec!["ftm", "ftm-bin"], true),
             ("ftm-bin", vec!["ftm", "ftm-bin"], true),
-            ("ftm-nightly-bin", vec!["ftm", "ftm-bin"], true),
+            ("ftm-nightly-bin", vec!["ftm", "ftm-bin"], false),
             ("ftm", vec!["ftm-bin"], false),
             ("ftm-bin", vec!["ftm"], false),
         ] {
@@ -1209,7 +1231,7 @@ mod tests {
             assert_eq!(serde_json::to_value(&install).unwrap()["kind"], kind);
         }
         assert_eq!(Install::fake("pacman_source"), Some(pacman("ftm", false)));
-        assert_eq!(Install::fake("paru"), Some(pacman("ftm", true)));
+        assert_eq!(Install::fake("paru"), Some(pacman("ftm-bin", true)));
         assert_eq!(Install::fake("snap"), None);
     }
 

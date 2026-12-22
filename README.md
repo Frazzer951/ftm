@@ -29,8 +29,8 @@ how this copy was installed:
 | --- | --- | --- |
 | Homebrew cask (`ftm`, `ftm@nightly`) | the app bundle's cask is in Homebrew's `Caskroom` | runs `brew upgrade --cask frazzer951/ftm/ftm` (or `ftm@nightly`) in a terminal workspace |
 | `.dmg` or a copied `FTM.app` | any other app bundle | links the `.dmg` for this Mac and says how to replace the app and clear the quarantine flag |
-| Arch `ftm` / `ftm-bin` from a paru PKGBUILD repository | pacman owns `/usr/bin/ftm-app` and `paru -Sl --pkgbuilds` lists the package | runs `paru -Sy --pkgbuilds` and `paru -S --pkgbuilds` in a terminal workspace; `ftm` compiles there |
-| Arch `ftm` / `ftm-bin` otherwise, and `ftm-nightly-bin` | pacman owns `/usr/bin/ftm-app` | downloads the package's release `PKGBUILD` and runs `makepkg -si` in a terminal workspace |
+| Arch `ftm-bin` from a paru PKGBUILD repository | pacman owns `/usr/bin/ftm-app` and `paru -Sl --pkgbuilds` lists the package | runs `paru -Sy --pkgbuilds` and `paru -S --pkgbuilds ftm-bin` in a terminal workspace |
+| Arch `ftm`, `ftm-nightly-bin`, and `ftm-bin` otherwise | pacman owns `/usr/bin/ftm-app` | downloads the package's release `PKGBUILD` and runs `makepkg -si` in a terminal workspace; `ftm` compiles there |
 | `.deb` | dpkg owns `/usr/bin/ftm-app` | downloads the `.deb` for this architecture and runs `sudo apt install ./FTM_…deb` in a terminal workspace |
 | `.rpm` | rpm owns `/usr/bin/ftm-app` | downloads the `.rpm` for this architecture and runs `sudo dnf install ./FTM-…rpm` in a terminal workspace |
 | `scripts/install.sh` | built with `FTM_SOURCE_BUILD` set | a notice only: pull and rerun `scripts/install.sh` |
@@ -83,8 +83,8 @@ paru -S ftm            # compiled on this machine from the release's source
 paru -S ftm-bin        # or: the prebuilt release
 ```
 
-`paru -Syu` then upgrades it with everything else. So does Update in the app. The two packages install the
-same files, so installing one replaces the other.
+`paru -Syu` then upgrades it with everything else. Update in the app upgrades just FTM: `ftm-bin` through paru, `ftm`
+from the release's own `PKGBUILD`. The two packages install the same files, so installing one replaces the other.
 
 Neither is on the AUR yet. Without paru, each release carries the `ftm-bin` `PKGBUILD`, which repackages the release's
 `.deb`:
