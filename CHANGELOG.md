@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.33] - 2026-12-22
+
+### App
+
+- feat(app): update the source-built ftm package, and Arch installs through paru
+- fix(app): update only ftm-bin through paru, and stop ftm-bin providing ftm
+
+### CI and releases
+
+- feat(release): package ftm built from source and push the PKGBUILDs to Frazzer951/pkgbuilds
+
 ## [0.1.32] - 2026-12-21
 
 ### App
