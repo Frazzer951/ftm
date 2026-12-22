@@ -1,0 +1,65 @@
+# Maintainer: Luke Eltiste <luke343279@gmail.com>
+# Rendered by .github/workflows/arch.yml, which fills in the version and checksum, attaches it to the release, pushes it
+# to Frazzer951/pkgbuilds and, with AUR_PUBLISH on, to the AUR. ftm-bin packages the same release without compiling.
+
+pkgname=ftm
+_pkgver=@VERSION@
+pkgver=${_pkgver//-/_}
+pkgrel=1
+pkgdesc="Terminal workspace manager for Claude Code agents"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Frazzer951/ftm"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3' 'gst-plugins-good' 'libayatana-appindicator' 'libsoup3' 'glib2' 'cairo' 'gdk-pixbuf2' 'dbus' 'hicolor-icon-theme' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'nodejs' 'npm')
+conflicts=('ftm-bin' 'ftm-nightly-bin')
+options=('!debug')
+source=("$pkgname-$_pkgver.tar.gz::$url/archive/v$_pkgver.tar.gz")
+sha256sums=('@SHA256_SOURCE@')
+
+_env() {
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export npm_config_cache="$srcdir/npm-cache"
+}
+
+prepare() {
+  _env
+  cd "ftm-$_pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+  cd app
+  npm ci
+}
+
+build() {
+  _env
+  cd "ftm-$_pkgver"
+  cargo build --release --frozen -p ftm -p ftmd
+  cd app
+  npm run tauri build -- --no-bundle -- --frozen
+}
+
+# ftm-app, ftm and ftmd stay side by side in /usr/bin: the app and ftmd find each other next to their own executable.
+package() {
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/{ftm-app,ftm,ftmd}
+
+  cd "ftm-$_pkgver"
+  local icons=app/src-tauri/icons hicolor="$pkgdir/usr/share/icons/hicolor"
+  install -Dm644 "$icons/32x32.png" "$hicolor/32x32/apps/ftm-app.png"
+  install -Dm644 "$icons/128x128.png" "$hicolor/128x128/apps/ftm-app.png"
+  install -Dm644 "$icons/128x128@2x.png" "$hicolor/256x256@2/apps/ftm-app.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  # The entry Tauri generates for the .deb.
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/FTM.desktop" <<DESKTOP
+[Desktop Entry]
+Categories=Development;
+Comment=$pkgdesc
+Exec=ftm-app
+StartupWMClass=ftm-app
+Icon=ftm-app
+Name=FTM
+Terminal=false
+Type=Application
+DESKTOP
+}

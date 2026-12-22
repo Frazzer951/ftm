@@ -66,6 +66,16 @@ for pkg in ftm-bin:FTM ftm-nightly-bin:FTM.Nightly; do
     "$RENDER" pkgbuild "$template" "$BASE" "$prefix" "$VERSION" "$REPO/LICENSE"
 done
 
+template=$REPO/packaging/aur/ftm/PKGBUILD tarball=$TMP/v$VERSION.tar.gz
+echo source >"$tarball"
+out=$("$RENDER" source "$template" "file://$tarball" "$VERSION") || fail "$template: exited non-zero"
+expect_line "$out" "_pkgver=$VERSION" "$template"
+expect_line "$out" "sha256sums=('$(sha "$tarball")')" "$template"
+: >"$tarball"
+expect_failure "$template with an empty tarball" "$RENDER" source "$template" "file://$tarball" "$VERSION"
+rm "$tarball"
+expect_failure "$template with a missing tarball" "$RENDER" source "$template" "file://$tarball" "$VERSION"
+
 stage FTM
 echo 'extra "@SHA256_OTHER@"' | cat "$REPO/packaging/homebrew/ftm.rb" - >"$TMP/extra.rb"
 expect_failure "a template with an unknown placeholder" "$RENDER" cask "$TMP/extra.rb" "$BASE" FTM "$VERSION"
