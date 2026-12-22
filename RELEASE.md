@@ -102,9 +102,11 @@ Repository secrets in Settings → Secrets and variables → Actions:
 | `ftm` | compiles the release's source tarball on the installing machine, with that machine's `makepkg.conf` flags |
 | `ftm-bin` | repackages the release's `.deb` |
 
-Both install the same files, so they conflict with each other and with `ftm-nightly-bin`. `ftm` installs its files by
-hand rather than through Tauri's bundler: when the bundle gains a file (an icon, a sidecar) or the `.desktop` entry
-changes, update `package()` in `packaging/aur/ftm/PKGBUILD` too.
+Both install the same files, so they conflict with each other and with `ftm-nightly-bin`. `ftm-bin` must not have
+`provides=('ftm')`: paru takes the first PKGBUILD in the repository whose name or `provides` matches, so `paru -S ftm`
+could build `ftm-bin` instead. `ftm` installs its files by hand rather than through Tauri's bundler: when the bundle
+gains a file (an icon, a sidecar) or the `.desktop` entry changes, update `package()` in `packaging/aur/ftm/PKGBUILD`
+too.
 
 [Frazzer951/pkgbuilds](https://github.com/Frazzer951/pkgbuilds) is a paru PKGBUILD repository: `<package>/PKGBUILD` and
 `<package>/.SRCINFO` on `main`. Each stable release commits `ftm <version>` to it. The job does nothing if the files
