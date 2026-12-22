@@ -3,15 +3,21 @@
 #
 #   scripts/render-package.sh cask TEMPLATE BASE_URL ASSET_PREFIX VERSION
 #   scripts/render-package.sh pkgbuild TEMPLATE BASE_URL ASSET_PREFIX VERSION LICENSE
+#   scripts/render-package.sh source TEMPLATE TARBALL_URL VERSION
 #
-# Downloads <BASE_URL>/<ASSET_PREFIX>_<VERSION>_<arch>.{dmg,deb} to hash them and prints the rendered file. Exits
-# non-zero if a download fails or any placeholder is left, so a missing asset never ships an empty-input checksum.
-# release.yml and nightly.yml use it; scripts/tests/render-package.sh covers it.
+# Downloads <BASE_URL>/<ASSET_PREFIX>_<VERSION>_<arch>.{dmg,deb}, or the source tarball, to hash them and prints the
+# rendered file. Exits non-zero if a download fails or any placeholder is left, so a missing asset never ships an
+# empty-input checksum. release.yml, arch.yml and nightly.yml use it; scripts/tests/render-package.sh covers it.
 set -euo pipefail
 
-usage() { echo "usage: $0 cask TEMPLATE BASE_URL ASSET_PREFIX VERSION | pkgbuild ... VERSION LICENSE" >&2; exit 2; }
-[ $# -ge 5 ] || usage
-KIND=$1 TEMPLATE=$2 BASE=$3 PREFIX=$4 VERSION=$5
+usage() {
+  echo "usage: $0 cask TEMPLATE BASE_URL ASSET_PREFIX VERSION | pkgbuild ... VERSION LICENSE |" \
+    "source TEMPLATE TARBALL_URL VERSION" >&2
+  exit 2
+}
+[ $# -ge 4 ] || usage
+KIND=$1 TEMPLATE=$2 BASE=$3
+if [ "$KIND" = source ]; then VERSION=$4; else PREFIX=$4 VERSION=${5:-}; fi
 
 EMPTY_SHA=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 
@@ -52,6 +58,11 @@ case $KIND in
     license=$(sha_file "$6")
     rendered=$(sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256_X86_64@/$x86_64/" -e "s/@SHA256_AARCH64@/$aarch64/" \
       -e "s/@SHA256_LICENSE@/$license/" "$TEMPLATE")
+    ;;
+  source)
+    [ $# -eq 4 ] || usage
+    source=$(sha_url "$BASE")
+    rendered=$(sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256_SOURCE@/$source/" "$TEMPLATE")
     ;;
   *) usage ;;
 esac

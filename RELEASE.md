@@ -32,13 +32,15 @@ The tag starts `.github/workflows/release.yml`:
 - **publish**: once every asset is up, makes the release public.
 - **homebrew**: renders `packaging/homebrew/ftm.rb` with the `.dmg` checksums and pushes it to
   [Frazzer951/homebrew-ftm](https://github.com/Frazzer951/homebrew-ftm) as `Casks/ftm.rb`.
-- **aur**: renders `packaging/aur/ftm-bin/PKGBUILD` with the `.deb` checksums and attaches it to the release as
-  `PKGBUILD`. It pushes it, with a fresh `.SRCINFO`, to [ftm-bin](https://aur.archlinux.org/packages/ftm-bin) only
-  when the repository variable `AUR_PUBLISH` is `true`. It isn't yet: there is no AUR account (see below).
+- **arch** (`.github/workflows/arch.yml`): renders `packaging/aur/ftm/PKGBUILD` with the source tarball's checksum and
+  `packaging/aur/ftm-bin/PKGBUILD` with the `.deb` checksums, attaches them to the release as `PKGBUILD-ftm` and
+  `PKGBUILD`, and pushes both with a fresh `.SRCINFO` to
+  [Frazzer951/pkgbuilds](https://github.com/Frazzer951/pkgbuilds) (see below). It pushes them to the AUR too, but only
+  when the repository variable `AUR_PUBLISH` is `true`. It isn't yet: there is no AUR account.
 
-A pre-release tag (`v0.1.0-rc.1`) runs the same build and publishes a GitHub pre-release, but the homebrew and aur jobs
-push nothing: they render the cask and PKGBUILD and upload them as workflow artifacts (the PKGBUILD is attached to the
-pre-release too). Use one to try the pipeline.
+A pre-release tag (`v0.1.0-rc.1`) runs the same build and publishes a GitHub pre-release, but the homebrew and arch jobs
+push nothing: they render the cask and PKGBUILDs and upload them as workflow artifacts (the PKGBUILDs are attached to
+the pre-release too). Use one to try the pipeline.
 
 If a build fails, fix it on `main`, delete the draft release and the tag (`git push origin :v<version>`), and cut the
 release again.
@@ -65,7 +67,7 @@ A run skips the build when `main` is still at the commit of the last nightly; ti
   (`brew install --cask frazzer951/ftm/ftm@nightly`), which links the CLI as `ftm-nightly`. It never touches
   `Casks/ftm.rb`.
 - **PKGBUILD**: renders `packaging/aur/ftm-nightly-bin/PKGBUILD` with the nightly `.deb` checksums and attaches it to
-  the pre-release as `PKGBUILD`, after publishing, as release.yml does for `ftm-bin`. It is never pushed to the AUR;
+  the pre-release as `PKGBUILD`, after publishing, as arch.yml does for `ftm-bin`. It is never pushed to the AUR;
   it is what the app's update check installs on the nightly channel. pacman's version can't contain `-`, so
   `0.1.4-nightly.20261014.11` becomes `0.1.4_nightly.20261014.11`. `vercmp` orders that after every earlier nightly and
   after the previous stable release. `ftm-nightly-bin` and `ftm-bin` both provide `ftm` and conflict with each other,
@@ -90,30 +92,67 @@ Repository secrets in Settings → Secrets and variables → Actions:
 | Secret | What |
 |---|---|
 | `HOMEBREW_TAP_TOKEN` | A fine-grained token with Contents: read and write on `Frazzer951/homebrew-ftm` only, used by the release and nightly workflows |
+| `PKGBUILDS_SSH_PRIVATE_KEY` | The private half of a deploy key with write access on `Frazzer951/pkgbuilds`, used by `arch.yml` |
+| `AUR_SSH_PRIVATE_KEY` | Not set yet; see [Publishing to the AUR](#publishing-to-the-aur-not-yet-on) |
+
+## Arch packages
+
+| Package | What |
+|---|---|
+| `ftm` | compiles the release's source tarball on the installing machine, with that machine's `makepkg.conf` flags |
+| `ftm-bin` | repackages the release's `.deb` |
+
+Both install the same files, so they conflict with each other and with `ftm-nightly-bin`. `ftm` installs its files by
+hand rather than through Tauri's bundler: when the bundle gains a file (an icon, a sidecar) or the `.desktop` entry
+changes, update `package()` in `packaging/aur/ftm/PKGBUILD` too.
+
+[Frazzer951/pkgbuilds](https://github.com/Frazzer951/pkgbuilds) is a paru PKGBUILD repository: `<package>/PKGBUILD` and
+`<package>/.SRCINFO` on `main`. Each stable release commits `ftm <version>` to it. The job does nothing if the files
+are unchanged, and it never replaces a newer version with an older one.
+
+To publish an existing release again, or to seed the repository, run Actions → Arch packages → Run workflow with the
+version, or:
+
+```sh
+gh workflow run arch.yml -f version=0.1.32
+```
+
+It uses the templates of the branch it runs on, so a packaging fix on `main` can go out without a new release; bump
+`pkgrel` in the template for that, and set it back to 1 for the next release.
+
+To test a template, render it into an empty directory and build it there, without installing:
+
+```sh
+scripts/render-package.sh source packaging/aur/ftm/PKGBUILD \
+  https://github.com/Frazzer951/ftm/archive/v<version>.tar.gz <version> > <dir>/PKGBUILD
+cd <dir> && makepkg -s
+```
 
 ## Publishing to the AUR (not yet on)
 
-`ftm-bin` is not on the AUR yet: there is no account to maintain it, and AUR registration is closed. Until it is, each
-release carries a `PKGBUILD` asset to build from (see the README). To turn publishing on:
+Neither package is on the AUR yet: there is no account to maintain them, and AUR registration is closed. The AUR keeps
+one git repository per package, so `arch.yml` pushes the same rendered files to each. To turn publishing on:
 
 1. Make an account at <https://aur.archlinux.org/register> once registration reopens.
-2. Make a key just for this: `ssh-keygen -t ed25519 -C ftm-bin-ci -f ~/.ssh/aur_ftm -N ''`. Paste
+2. Make a key just for this: `ssh-keygen -t ed25519 -C ftm-ci -f ~/.ssh/aur_ftm -N ''`. Paste
    `~/.ssh/aur_ftm.pub` into My Account → SSH Public Key, and `~/.ssh/aur_ftm` into a new repository secret,
    `AUR_SSH_PRIVATE_KEY`.
 3. Set the repository variable `AUR_PUBLISH` to `true` (Settings → Secrets and variables → Actions → Variables).
-4. Create the package. The AUR creates a package the first time anyone pushes to a new name, so the next release's aur
-   job normally does it. To do it now from the latest release, or if that push is refused:
+4. Create the packages. The AUR creates a package the first time anyone pushes to a new name, so the next release does
+   it, or run `arch.yml` for the latest release to do it now. If that push is refused, push by hand, for `ftm` and
+   `ftm-bin` alike:
 
    ```sh
-   GIT_SSH_COMMAND='ssh -i ~/.ssh/aur_ftm' git clone ssh://aur@aur.archlinux.org/ftm-bin.git
-   cd ftm-bin
-   curl -fLO https://github.com/Frazzer951/ftm/releases/latest/download/PKGBUILD
-   makepkg --printsrcinfo > .SRCINFO
-   git add PKGBUILD .SRCINFO && git commit -m "ftm-bin <version>"
+   git clone https://github.com/Frazzer951/pkgbuilds.git
+   GIT_SSH_COMMAND='ssh -i ~/.ssh/aur_ftm' git clone ssh://aur@aur.archlinux.org/ftm.git
+   cp pkgbuilds/ftm/{PKGBUILD,.SRCINFO} ftm/
+   cd ftm
+   git add PKGBUILD .SRCINFO && git commit -m "ftm <version>"
    GIT_SSH_COMMAND='ssh -i ~/.ssh/aur_ftm' git push origin master
    ```
 
-   Later releases update it from CI. Then change the README's Arch section to `yay -S ftm-bin`.
+   Later releases update them from CI. Then add `paru -S ftm` without the `paru.conf` section to the README's Arch
+   section.
 
 ## Signing
 

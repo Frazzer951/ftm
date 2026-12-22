@@ -1,0 +1,160 @@
+name: Arch packages
+
+# Renders the ftm (built from source) and ftm-bin PKGBUILDs for a published release, attaches them to it and, unless it
+# is a pre-release, pushes both to Frazzer951/pkgbuilds, a paru PKGBUILD repository. They also go to the AUR when the
+# repository variable AUR_PUBLISH is "true" (see RELEASE.md). release.yml calls it for every tag; run it by hand to
+# publish an existing release again. The templates come from the ref it runs on, not from the release's tag.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The published release to package, without the leading v
+        required: true
+        type: string
+    secrets:
+      PKGBUILDS_SSH_PRIVATE_KEY:
+        required: false
+      AUR_SSH_PRIVATE_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The published release to package, e.g. 0.1.32
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    name: render PKGBUILDs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the version
+        id: version
+        env:
+          INPUT: ${{ inputs.version }}
+        run: |
+          version=${INPUT#v}
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::'$INPUT' is not a version"
+            exit 1
+          fi
+          prerelease=false
+          case $version in *-*) prerelease=true ;; esac
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >>"$GITHUB_OUTPUT"
+      - name: Render the PKGBUILDs
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          repo=https://github.com/$GITHUB_REPOSITORY
+          mkdir -p out/ftm out/ftm-bin
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/v$VERSION/LICENSE" -o "$RUNNER_TEMP/LICENSE"
+          scripts/render-package.sh source packaging/aur/ftm/PKGBUILD "$repo/archive/v$VERSION.tar.gz" "$VERSION" \
+            >out/ftm/PKGBUILD
+          scripts/render-package.sh pkgbuild packaging/aur/ftm-bin/PKGBUILD "$repo/releases/download/v$VERSION" FTM \
+            "$VERSION" "$RUNNER_TEMP/LICENSE" >out/ftm-bin/PKGBUILD
+          cat out/*/PKGBUILD
+      - name: Generate .SRCINFO
+        run: |
+          for pkg in ftm ftm-bin; do
+            # makepkg refuses to run as root.
+            docker run --rm -i --network none --user nobody -w /tmp archlinux:latest \
+              sh -c 'cat >PKGBUILD && makepkg --printsrcinfo' <"out/$pkg/PKGBUILD" >"$RUNNER_TEMP/srcinfo"
+            grep -qx "pkgname = $pkg" "$RUNNER_TEMP/srcinfo"
+            mv "$RUNNER_TEMP/srcinfo" "out/$pkg/.SRCINFO"
+          done
+          cat out/*/.SRCINFO
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pkgbuilds
+          path: out
+          include-hidden-files: true
+      # Workflow artifacts need a GitHub login to download; release assets don't. The app's
+      # update check downloads these by name: PKGBUILD is ftm-bin's.
+      - name: Attach the PKGBUILDs to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cp out/ftm-bin/PKGBUILD "$RUNNER_TEMP/PKGBUILD"
+          cp out/ftm/PKGBUILD "$RUNNER_TEMP/PKGBUILD-ftm"
+          gh release upload "v$VERSION" "$RUNNER_TEMP/PKGBUILD" "$RUNNER_TEMP/PKGBUILD-ftm" --clobber \
+            -R "$GITHUB_REPOSITORY"
+
+  pkgbuilds:
+    name: push to Frazzer951/pkgbuilds
+    needs: render
+    if: needs.render.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: push-pkgbuilds
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pkgbuilds
+          path: out
+      - name: Push both packages
+        env:
+          SSH_KEY: ${{ secrets.PKGBUILDS_SSH_PRIVATE_KEY }}
+          VERSION: ${{ needs.render.outputs.version }}
+        run: |
+          [ -n "$SSH_KEY" ] || { echo "::error::the secret PKGBUILDS_SSH_PRIVATE_KEY is not set"; exit 1; }
+          (umask 077 && printf '%s\n' "$SSH_KEY" >"$RUNNER_TEMP/key")
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          # GitHub's host key, from https://api.github.com/meta.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" \
+            >"$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git clone git@github.com:Frazzer951/pkgbuilds.git pkgbuilds
+          cd pkgbuilds
+          current=$(sed -n 's/^_pkgver=//p' ftm/PKGBUILD 2>/dev/null || true)
+          if [ "$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            echo "::warning::pkgbuilds already has the newer $current; not going back to $VERSION"
+            exit 0
+          fi
+          for pkg in ftm ftm-bin; do
+            mkdir -p "$pkg"
+            cp "../out/$pkg/PKGBUILD" "../out/$pkg/.SRCINFO" "$pkg/"
+            git add "$pkg/PKGBUILD" "$pkg/.SRCINFO"
+          done
+          if git diff --cached --quiet; then echo "pkgbuilds already at $VERSION"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "ftm $VERSION"
+          git push origin HEAD:main
+
+  aur:
+    name: aur ${{ matrix.pkgname }}
+    needs: render
+    if: needs.render.outputs.prerelease == 'false' && vars.AUR_PUBLISH == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        pkgname: [ftm, ftm-bin]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pkgbuilds
+          path: out
+      # Regenerates .SRCINFO from the PKGBUILD in an Arch container before pushing.
+      - uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
+        with:
+          pkgname: ${{ matrix.pkgname }}
+          pkgbuild: out/${{ matrix.pkgname }}/PKGBUILD
+          commit_username: Luke Eltiste
+          commit_email: luke343279@gmail.com
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: ${{ matrix.pkgname }} ${{ needs.render.outputs.version }}
